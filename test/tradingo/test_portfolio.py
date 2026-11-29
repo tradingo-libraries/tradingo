@@ -1102,6 +1102,26 @@ class TestApplyDealingRules:
         # 1412 * 0.01 == 14.120000000000001 without rounding
         assert repr(float(result["SOXX"].iloc[-1])) == "14.12"
 
+    def test_apply_dealing_rules_shares_are_whole_units(self) -> None:
+        """SHARES round to whole units despite a 0.01 lot; other types don't."""
+
+        dates = pd.date_range("2024-01-01", periods=4)
+        path = [0.4, 1.35, 2.6, 0.2]
+        positions = pd.DataFrame({"ETF": path, "FX": path}, index=dates)
+        instruments = pd.DataFrame(
+            {
+                "instrument.type": ["SHARES", "CURRENCIES"],
+                "instrument.lotSize": [0.01, 0.01],
+                "dealingRules.minDealSize.value": [1.0, 0.01],
+            },
+            index=pd.Index(["ETF", "FX"], name="Symbol"),
+        )
+
+        result = apply_dealing_rules(positions, instruments)
+
+        assert result["ETF"].to_list() == [0.0, 1.0, 3.0, 0.0]
+        assert result["FX"].to_list() == path
+
     def test_apply_dealing_rules_missing_instruments(self) -> None:
         """Missing instruments default to lot_size=1, min_deal=0."""
 
