@@ -184,6 +184,10 @@ symbols_in:
   Most of the cost is reading 15× the bytes, so the read is still ~5–6× slower
   than reading a stored 15-min series (cluster, 100-column panel: ~0.55s vs ~0.1s).
   Short windows (≤30 days) cost a few tens of ms either way.
+- Fragmentation dominates both (`scripts/benchmark_fragmentation.py`): a symbol written a
+  bar at a time (the sampler's `_rt` libraries) holds ~1 segment per bar, and each segment
+  costs ~0.9 ms to read from MinIO (~1.3 ms resampled). One fragmented day of 1-min bars
+  reads in ~1.3 s against ~12 ms compacted; `defragment_symbol_data` restores it.
 
 ## Environment Variables
 
