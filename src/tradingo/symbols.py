@@ -31,6 +31,7 @@ from arcticdb.exceptions import (
 from arcticdb_ext.exceptions import InternalException
 
 from tradingo import telemetry
+from tradingo.resample import Resample, pop_resample
 
 logger = logging.getLogger(__name__)
 
@@ -508,6 +509,15 @@ def symbol_provider(
                 read_kwargs = dict(symbol.kwargs)
                 return_metadata = bool(read_kwargs.pop("metadata", False))
                 is_optional = bool(read_kwargs.pop("optional", False))
+                resample = pop_resample(read_kwargs)
+                date_range = (
+                    None
+                    if (with_no_date or return_metadata)
+                    else (
+                        pd.Timestamp(start_date) if start_date else None,
+                        pd.Timestamp(end_date) if end_date else None,
+                    )
+                )
                 try:
                     with telemetry.span(
                         "arcticdb.read",
@@ -518,19 +528,27 @@ def symbol_provider(
                             "arcticdb.symbol": symbol.symbol,
                         },
                     ) as read_span:
-                        item = arctic.get_library(
+                        lib = arctic.get_library(
                             symbol.library,
                             create_if_missing=True,
-                        ).read(
-                            symbol.symbol,
-                            date_range=(
-                                None
-                                if (with_no_date or return_metadata)
-                                else (
-                                    pd.Timestamp(start_date) if start_date else None,
-                                    pd.Timestamp(end_date) if end_date else None,
+                        )
+                        resampled_columns: list[str] | None = None
+                        if resample is not None and not return_metadata:
+                            read_kwargs, date_range, resampled_columns = (
+                                _resample_read_args(
+                                    lib,
+                                    symbol.symbol,
+                                    resample,
+                                    read_kwargs,
+                                    date_range,
                                 )
-                            ),
+                            )
+                            telemetry.annotate(
+                                read_span, **{"arcticdb.resample": resample.rule}
+                            )
+                        item = lib.read(
+                            symbol.symbol,
+                            date_range=date_range,
                             **read_kwargs,
                         )
                         telemetry.annotate(
@@ -540,6 +558,9 @@ def symbol_provider(
                         return item.metadata  # type: ignore[no-any-return]
                     data = item.data
                     assert isinstance(data, pd.DataFrame)
+                    if resampled_columns is not None:
+                        # ArcticDB doesn't keep the aggregation's column order
+                        data = data[resampled_columns]
                     if (
                         not with_no_date
                         and isinstance(data.index, pd.DatetimeIndex)
@@ -548,6 +569,11 @@ def symbol_provider(
                         data.index = data.index.tz_localize("UTC")
                     return data
                 except InternalException as ex:
+                    if resample is not None and "pickled" in ex.args[0]:
+                        raise ValueError(
+                            f"{symbol.library}/{symbol.symbol} is pickled:"
+                            f" resample={resample.rule} needs a dataframe symbol"
+                        ) from ex
                     if (
                         "The data for this symbol is pickled" in ex.args[0]
                         or "Cannot apply date range filter to symbol" in ex.args[0]
@@ -590,6 +616,36 @@ def symbol_provider(
         return wrapper
 
     return decorator
+
+
+def _resample_read_args(
+    lib: adb.library.Library,
+    symbol: str,
+    resample: Resample,
+    read_kwargs: dict[str, Any],
+    date_range: tuple[pd.Timestamp | None, pd.Timestamp | None] | None,
+) -> tuple[
+    dict[str, Any],
+    tuple[pd.Timestamp | None, pd.Timestamp | None] | None,
+    list[str],
+]:
+    """Read kwargs, date range and output columns for an ArcticDB resample.
+
+    ``columns`` can't be combined with a query builder, so it narrows the
+    aggregation instead; without it the columns come from the description.
+    """
+    read_kwargs = dict(read_kwargs)
+    columns = read_kwargs.pop("columns", None)
+    if columns is None:
+        description = lib.get_description(symbol, as_of=read_kwargs.get("as_of"))
+        columns = [c.name for c in description.columns]
+    if read_kwargs.get("query_builder") is not None:
+        raise ValueError(f"{symbol}: resample can't be combined with query_builder")
+    aggregations = resample.aggregations(list(columns), symbol)
+    read_kwargs["query_builder"] = resample.query_builder(aggregations)
+    if date_range is not None:
+        date_range = resample.date_range(*date_range)
+    return read_kwargs, date_range, list(aggregations)
 
 
 def _envoke_symbology_function(

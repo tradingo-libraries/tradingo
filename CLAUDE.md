@@ -155,6 +155,36 @@ my.stage.name:                          # Stage: run tasks a, b, c in one proces
   depends_on: ["upstream.task"]         # External deps (auto-computed if omitted)
 ```
 
+### Symbol query strings (read options, per symbol)
+
+`symbols_in` strings take read options after `?`: `columns=A,B`, `as_of=<version>`,
+`optional=true` (missing → `None`), `metadata=true` (read the metadata instead of
+the data), and **resample on read** (`resample.py`), done by ArcticDB's
+`QueryBuilder.resample`:
+
+```yaml
+symbols_in:
+  close: "prices_1min/ndx100.mid.close?resample=15min"                # agg inferred: close → last
+  bars: "prices_dukascopy_1min/EUR/USD.bid?resample=1h&agg=last,Volume:sum"
+```
+
+- `resample=<rule>`: fixed widths only (`s`, `min`, `h`, `D` multiples). Buckets sit
+  on the UTC epoch (+ `offset=<timedelta>`); `closed` / `label` = `left` (default) | `right`.
+- `agg`: `first|last|min|max|sum|mean|count`; bare = every column, `col:how` = one
+  column. Otherwise inferred from the symbol's last dotted part (panels: `….close`),
+  then the column name (`Open`/`High`/`Low`/`Close`/`Volume`): open → first,
+  high → max, low → min, close → last, volume/count/trades → sum, else last.
+- Only whole buckets inside `[start_date, end_date]` are returned (the forming
+  bucket at the end of a run is dropped); `partial=true` keeps the cut edge buckets.
+  `no_date` reads aren't trimmed. Empty buckets are omitted, not NaN (ArcticDB).
+- `columns=` narrows the aggregation (ArcticDB can't combine it with a query builder).
+  Pickled symbols can't be resampled (raises).
+- Cost (5y of 1-min → 15-min, `scripts/benchmark_resample.py`): ArcticDB resampling
+  adds ~20–40% to a plain 1-min read; reading and resampling in pandas takes 2–6× as long.
+  Most of the cost is reading 15× the bytes, so the read is still ~5–6× slower
+  than reading a stored 15-min series (cluster, 100-column panel: ~0.55s vs ~0.1s).
+  Short windows (≤30 days) cost a few tens of ms either way.
+
 ## Environment Variables
 
 | Variable | Required | Default | Purpose |
