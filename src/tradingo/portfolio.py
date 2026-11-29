@@ -14,6 +14,10 @@ from tradingo import symbols
 
 logger = logging.getLogger(__name__)
 
+# IG instrument types dealt in whole units: IG rejects fractional sizes on them
+# ("Rejected: 11") despite advertising a 0.01 lot size.
+WHOLE_UNIT_INSTRUMENT_TYPES = frozenset({"SHARES"})
+
 
 @symbols.lib_provider(signals="signals")  # pyright: ignore
 def portfolio_construction(
@@ -289,16 +293,21 @@ def apply_dealing_rules(
     instruments: pd.DataFrame,
     lot_size_col: str = "instrument.lotSize",
     min_deal_size_col: str = "dealingRules.minDealSize.value",
+    instrument_type_col: str = "instrument.type",
 ) -> pd.DataFrame:
     """Apply dealing rules to positions.
 
     Rounds positions to lot size multiples and filters trades below minimum deal size.
+    Instruments IG only deals in whole units (``SHARES``) are rounded to whole units
+    whatever lot size it advertises, as ``tradingo.engine.ig`` does when trading, so
+    the stored position is the one that is dealt.
     Trades are computed from current adjusted position to target rounded position.
 
     :param positions: Wide format DataFrame (index=time, columns=symbols)
     :param instruments: DataFrame with dealing rules (index=Symbol)
     :param lot_size_col: Column for lot size (position must be multiple of this)
     :param min_deal_size_col: Column for minimum trade size
+    :param instrument_type_col: Column for the IG instrument type
     :return: Adjusted positions
     """
     if not lot_size_col:
@@ -307,6 +316,13 @@ def apply_dealing_rules(
         lot_sizes = np.asarray(
             instruments[lot_size_col].reindex(positions.columns).fillna(1).astype(float)
         )
+    if instrument_type_col and instrument_type_col in instruments.columns:
+        whole_units = (
+            instruments[instrument_type_col]
+            .reindex(positions.columns)
+            .isin(WHOLE_UNIT_INSTRUMENT_TYPES)
+        )
+        lot_sizes = np.where(whole_units, np.maximum(lot_sizes, 1.0), lot_sizes)
     if not min_deal_size_col:
         min_deals = np.asarray(pd.Series(1.0, index=positions.columns))
     else:

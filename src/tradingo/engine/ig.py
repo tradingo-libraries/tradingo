@@ -30,6 +30,7 @@ import numpy as np
 import pandas as pd
 
 from tradingo.ig_rest import IGService
+from tradingo.portfolio import WHOLE_UNIT_INSTRUMENT_TYPES
 from tradingo.sampling.ig import get_ig_service
 from tradingo.settings import DEFAULT_IG_PROFILE
 
@@ -41,9 +42,6 @@ logger = logging.getLogger(__name__)
 SIZE_DECIMALS = 2
 
 TRADEABLE = "TRADEABLE"
-
-# Instrument types IG will only deal in whole units.
-WHOLE_UNIT_INSTRUMENT_TYPES = frozenset({"SHARES"})
 
 # IG accepts up to 50 epics per /markets request.
 MARKETS_BATCH_SIZE = 50
