@@ -329,12 +329,16 @@ def _align_index_tz_to_stored(
 
 
 def _migrate_symbol(
-    lib: adb.library.Library, sym: str, data: pd.DataFrame, mismatch: str
+    lib: adb.library.Library,
+    sym: str,
+    data: pd.DataFrame,
+    mismatch: str | None = None,
 ) -> None:
     """Rewrite the stored ``sym`` in the schema of ``data``.
 
     ``mismatch`` is ArcticDB's description of the difference (the rejected
-    update's error message), for the log. The previous version stays in the
+    update's error message), for the log. It is optional because
+    tradingo-sampler calls this without it. The previous version stays in the
     version history.
     """
     stored = lib.read(sym)

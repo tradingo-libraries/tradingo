@@ -21,11 +21,12 @@ dependencies = [
   "pandera",
   "arcticdb[arrow]>=7.0",
   "PyYAML",
+  "jinja2",
+  "matplotlib",
   "yfinance",
   "lxml>=6.0.3",
   "pandas_market_calendars",
   "trading_ig>=0.0.24",
-  "riskfolio-lib>=7.3.0",
   "tenacity",
   "lightgbm>=4.6.0",
   "pycountry",
@@ -85,10 +86,8 @@ override-dependencies = ["pandas>=3.1"]
 # versions that still satisfy our (loose) pins have no cp314 wheel and fail to
 # build from source. Steer these transitive deps up on 3.14 only — this
 # constrains existing transitive deps, not new runtime deps.
-#   scs       : cp314 wheels from 3.2.8 (riskfolio-lib allows 3.2.7.post2)
 #   scipy     : cp314 wheels from 1.16.2
 constraint-dependencies = [
-  "scs>=3.2.8; python_version >= '3.14'",
   "scipy>=1.16.2; python_version >= '3.14'",
 ]
 
@@ -145,7 +144,6 @@ module = [
   "dateutil.*",
   "sklearn.*",
   "yfinance",
-  "riskfolio",
   "yaml",
   "setuptools",
   "numba",
