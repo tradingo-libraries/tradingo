@@ -471,6 +471,27 @@ def _is_frame(value: object) -> bool:
     return pa is not None and isinstance(value, (pa.Table, pa.ChunkedArray))
 
 
+def _published_frame(data: Any) -> Any:
+    """A returned ``polars.DataFrame`` as the pandas frame to publish.
+
+    The inverse of a polars read: a leading date or datetime column becomes the
+    index (unnamed if it is ``__index__``), and nulls become missing values.
+    Anything else is returned as it is.
+    """
+    pl = sys.modules.get("polars")  # see _is_frame
+    if pl is None or not isinstance(data, pl.DataFrame):
+        return data
+    frame = data.to_pandas()
+    if not data.width or data.dtypes[0] not in (pl.Datetime, pl.Date):
+        return frame
+    name = data.columns[0]
+    frame = frame.set_index(name)
+    frame.index = pd.DatetimeIndex(frame.index).rename(
+        None if name == "__index__" else name
+    )
+    return frame
+
+
 class Symbol(NamedTuple):
     library: str
     symbol: str
@@ -851,6 +872,9 @@ def symbol_publisher(
 ) -> Callable[[Callable[P, R]], PublishedFunction[P, R]]:
     """Publish the frames ``func`` returns to ``symbols``.
 
+    Frames are pandas or polars. A polars frame is converted before anything
+    else: its leading date or datetime column, if any, becomes the index.
+
     ``coerce_*`` bend the published frame to the stored schema. ``migrate_schema``
     goes the other way for functions with a fixed output schema: when an update
     is rejected because the stored schema differs, the stored history is
@@ -945,6 +969,8 @@ def symbol_publisher(
                     formatted_symbols = tuple(template.format(*s) for s in symbols_)
                 else:
                     formatted_symbols = symbols
+
+                batch = tuple(_published_frame(data) for data in batch)
 
                 if dry_run:
                     for data, symbol in zip(batch, formatted_symbols, strict=True):

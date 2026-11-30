@@ -1,5 +1,5 @@
 from collections.abc import Iterator
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
@@ -1437,3 +1437,72 @@ def test_symbol_provider_unannotated_and_mixed_union_read_pandas(
     first, second = provider(arctic=arctic)  # type: ignore
     assert isinstance(first, pd.DataFrame)
     assert isinstance(second, pd.DataFrame)
+
+
+# =============================================================================
+# publishing polars
+# =============================================================================
+
+
+def test_symbol_publisher_polars_round_trip(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    """Read as polars, return polars (a NamedTuple too), publish; then update."""
+
+    class Result(NamedTuple):
+        doubled: pl.DataFrame
+        gaps: pl.DataFrame
+
+    @symbol_provider(prices="my-lib/ten-days")  # type: ignore[type-var]
+    @symbol_publisher("out/doubled", "out/gaps", astype={"B": np.dtype("float32")})
+    def task(prices: pl.DataFrame | pl.LazyFrame) -> Any:
+        frame = prices.lazy().collect()
+        return Result(
+            frame.with_columns(pl.col("A", "B") * 2),
+            frame.select("DateTime", pl.when(pl.col("A") > 4).then("A").alias("A")),
+        )
+
+    for _ in range(2):
+        task(arctic=arctic, dry_run=False)  # type: ignore
+
+    out = arctic.get_library("out")
+    pd.testing.assert_frame_equal(
+        out.read("doubled").data,
+        (ten_days * 2).astype({"B": "float32"}),
+        check_freq=False,
+    )
+    pd.testing.assert_frame_equal(
+        out.read("gaps").data,
+        ten_days[["A"]].where(ten_days["A"] > 4),
+        check_freq=False,
+    )
+
+
+def test_symbol_publisher_polars_unnamed_and_missing_index(arctic: Arctic) -> None:
+    times = pd.date_range("2026-01-01", periods=2, tz="utc", unit="ns")
+
+    @symbol_publisher("out/unnamed", "out/no-index")
+    def task() -> Any:
+        return (
+            pl.DataFrame({"__index__": times, "A": [1.0, 2.0]}),
+            pl.DataFrame({"A": [1, 2]}),
+        )
+
+    task(arctic=arctic, dry_run=False)
+
+    out = arctic.get_library("out")
+    unnamed = out.read("unnamed").data
+    assert unnamed.index.equals(times) and unnamed.index.name is None
+    assert out.read("no-index").data.to_dict("list") == {"A": [1, 2]}
+
+
+def test_symbol_publisher_polars_dry_run(arctic: Arctic) -> None:
+    times = pd.date_range("2026-01-01", periods=2, tz="utc", unit="ns")
+
+    @symbol_publisher("out/a")
+    def task() -> Any:
+        return pl.DataFrame({"DateTime": times, "A": [1.0, 2.0]})
+
+    result = task(arctic=arctic, dry_run=True)
+    assert result is not None
+    assert result[("out/a", "A")].to_dict() == dict(zip(times, [1.0, 2.0]))
