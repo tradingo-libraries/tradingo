@@ -1313,3 +1313,127 @@ def test_symbol_publisher_tz_alignment_keeps_other_mismatches(arctic: Arctic) ->
 
     with pytest.raises(StreamDescriptorMismatch):
         publisher(arctic=arctic, dry_run=False)
+
+
+# =============================================================================
+# output_format from the parameter's annotation
+# =============================================================================
+
+
+def test_symbol_provider_infers_polars_from_annotation(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1="my-lib/ten-days")
+    def provider(input_1: pl.DataFrame) -> Any:
+        return input_1
+
+    result = provider(  # type: ignore
+        arctic=arctic,
+        start_date=pd.Timestamp("2026-01-03", tz="utc"),
+        end_date=pd.Timestamp("2026-01-04", tz="utc"),
+    )
+    assert isinstance(result, pl.DataFrame)
+    assert result["A"].to_list() == [2.0, 3.0]
+
+
+def test_symbol_provider_infers_pyarrow_from_annotation(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1="my-lib/ten-days")
+    def provider(input_1: pa.Table) -> Any:
+        return input_1
+
+    assert isinstance(provider(arctic=arctic), pa.Table)  # type: ignore
+
+
+def test_symbol_provider_explicit_output_format_beats_annotation(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1="my-lib/ten-days?output_format=PANDAS")
+    def provider(input_1: pl.DataFrame) -> Any:
+        return input_1
+
+    assert isinstance(provider(arctic=arctic), pd.DataFrame)  # type: ignore
+
+
+def test_symbol_provider_override_without_format_keeps_annotation(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1="my-lib/other")
+    def provider(input_1: pl.DataFrame) -> Any:
+        return input_1
+
+    result = provider(arctic=arctic, input_1="my-lib/ten-days")  # type: ignore
+    assert isinstance(result, pl.DataFrame)
+
+
+def test_symbol_provider_infers_through_publisher(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    """Task.function wraps the publisher first; the annotation is still seen."""
+    seen: list[object] = []
+
+    def task(input_1: pl.DataFrame | None) -> pd.DataFrame:
+        seen.append(input_1)
+        assert input_1 is not None
+        return input_1.to_pandas().set_index("DateTime")
+
+    function = symbol_provider(input_1="my-lib/ten-days")(  # type: ignore[type-var]
+        symbol_publisher("my-lib/ten-days-copy")(task)
+    )
+    function(arctic=arctic, dry_run=False)  # type: ignore
+
+    assert isinstance(seen[0], pl.DataFrame)
+    copied = arctic.get_library("my-lib").read("ten-days-copy").data
+    assert copied["A"].tolist() == ten_days["A"].tolist()
+
+
+def test_symbol_provider_infers_dict_values(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(
+        inputs={"a": "my-lib/ten-days", "b": "my-lib/ten-days?output_format=pandas"}  # type: ignore[arg-type]
+    )
+    def provider(inputs: dict[str, pl.DataFrame]) -> Any:
+        return inputs
+
+    result = provider(arctic=arctic)  # type: ignore
+    assert isinstance(result["a"], pl.DataFrame)
+    assert isinstance(result["b"], pd.DataFrame)
+
+
+def test_symbol_provider_infers_from_unresolvable_string_annotation(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    """A forward reference that can't be evaluated is read as text."""
+
+    def task(input_1: Any, other: Any = None) -> Any:
+        return input_1
+
+    task.__annotations__ = {"input_1": "pl.DataFrame | None", "other": "Missing"}
+    provider = symbol_provider(input_1="my-lib/ten-days")(task)
+
+    assert isinstance(provider(arctic=arctic), pl.DataFrame)  # type: ignore
+
+
+def test_symbol_provider_list_rejects_polars_annotation(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1=["my-lib/ten-days", "my-lib/ten-days"])
+    def provider(input_1: pl.DataFrame) -> Any:
+        return input_1
+
+    with pytest.raises(SymbolParseError, match="can't be annotated as POLARS"):
+        provider(arctic=arctic)  # type: ignore
+
+
+def test_symbol_provider_unannotated_and_mixed_union_read_pandas(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1="my-lib/ten-days", input_2="my-lib/ten-days")
+    def provider(input_1, input_2: pl.DataFrame | pd.DataFrame) -> Any:  # type: ignore[no-untyped-def]
+        return input_1, input_2
+
+    first, second = provider(arctic=arctic)  # type: ignore
+    assert isinstance(first, pd.DataFrame)
+    assert isinstance(second, pd.DataFrame)

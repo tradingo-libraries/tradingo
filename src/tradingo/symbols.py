@@ -6,6 +6,8 @@ import inspect
 import logging
 import re
 import sys
+import types
+import typing
 from collections import defaultdict
 from collections.abc import Callable
 from typing import (
@@ -368,6 +370,87 @@ def _parse_output_format(value: str) -> adb.OutputFormat:
         ) from None
 
 
+_WRAPPED = "__tradingo_wrapped__"
+"""Set on the decorators' wrappers to the function they wrap.
+
+Not ``__wrapped__``: ``inspect.signature`` follows that, and the wrappers'
+signatures (see ``_add_params``) must stay their own.
+"""
+
+
+def _innermost(func: Callable[..., Any]) -> Callable[..., Any]:
+    """The task function under any symbol_publisher / provider wrappers."""
+    while (inner := getattr(func, _WRAPPED, None)) is not None:
+        func = inner
+    return func
+
+
+_FORMAT_BY_TYPE = {
+    ("pandas", "DataFrame"): adb.OutputFormat.PANDAS,
+    ("polars", "DataFrame"): adb.OutputFormat.POLARS,
+    ("pyarrow", "Table"): adb.OutputFormat.PYARROW,
+}
+_FORMAT_BY_NAME = {
+    f"{alias}.{name}": fmt
+    for (module, name), fmt in _FORMAT_BY_TYPE.items()
+    for alias in (module, {"pandas": "pd", "polars": "pl", "pyarrow": "pa"}[module])
+}
+
+
+def _annotation_format(annotation: object) -> adb.OutputFormat | None:
+    """The output format a parameter's annotation asks for, if any.
+
+    ``pl.DataFrame`` -> POLARS, ``pa.Table`` -> PYARROW, ``pd.DataFrame`` ->
+    PANDAS, also inside ``X | None`` and ``dict[str, X]`` (dict inputs). A union
+    of different frame types, or anything else, asks for nothing.
+    """
+    if isinstance(annotation, str):
+        return _annotation_string_format(annotation)
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin in (typing.Union, types.UnionType):
+        formats = {_annotation_format(a) for a in args if a is not type(None)} - {None}
+        return formats.pop() if len(formats) == 1 else None
+    if origin is dict and len(args) == 2:
+        return _annotation_format(args[1])
+    if isinstance(annotation, type):
+        key = (annotation.__module__.partition(".")[0], annotation.__name__)
+        return _FORMAT_BY_TYPE.get(key)
+    return None
+
+
+def _annotation_string_format(text: str) -> adb.OutputFormat | None:
+    """``_annotation_format`` for an annotation that couldn't be evaluated.
+
+    Recognises the spellings ``pl.DataFrame`` / ``polars.DataFrame`` (etc.),
+    optionally ``| None``, ``Optional[...]`` or ``dict[str, ...]``.
+    """
+    text = text.replace(" ", "")
+    if match := re.fullmatch(r"(?:dict|Dict)\[str,(.+)\]", text):
+        text = match.group(1)
+    if match := re.fullmatch(r"Optional\[(.+)\]", text):
+        text = match.group(1)
+    formats = {_FORMAT_BY_NAME.get(part) for part in text.split("|") if part != "None"}
+    formats.discard(None)
+    return formats.pop() if len(formats) == 1 else None
+
+
+def _parameter_formats(
+    func: Callable[..., Any], names: typing.Iterable[str]
+) -> dict[str, adb.OutputFormat]:
+    """Output formats the task function's annotations ask for, by parameter."""
+    inner = _innermost(func)
+    try:
+        hints: dict[str, object] = typing.get_type_hints(inner)
+    except Exception:  # unresolvable forward references: read them as text
+        hints = dict(getattr(inner, "__annotations__", {}))
+    formats = {}
+    for name in names:
+        if name in hints and (fmt := _annotation_format(hints[name])) is not None:
+            formats[name] = fmt
+    return formats
+
+
 def _is_frame(value: object) -> bool:
     """Whether ``value`` is data handed in directly rather than a symbol to read.
 
@@ -403,7 +486,9 @@ class Symbol(NamedTuple):
         Query parameters are read arguments: ``as_of`` (version), ``columns``
         (comma separated), ``metadata`` / ``optional`` (flags) and
         ``output_format`` (``PANDAS``, ``POLARS`` or ``PYARROW``, any case,
-        mapped to ``arcticdb.OutputFormat``). Others pass through as strings.
+        mapped to ``arcticdb.OutputFormat``; without it ``symbol_provider``
+        reads the type the parameter is annotated with). Others pass through as
+        strings.
         """
 
         string_kwargs = {k: str(v) for k, v in kwargs.items()}
@@ -485,6 +570,7 @@ def lib_provider(
             updated=(),
         )
         _add_params(wrapper, "arctic")
+        setattr(wrapper, _WRAPPED, func)
         return wrapper
 
     return decorator
@@ -511,6 +597,10 @@ def symbol_provider(
     def decorator(
         func: Callable[P, ROpt],
     ) -> SymbolProvided[P, ROpt]:
+        # Reads default to the type each parameter is annotated with; a
+        # symbol's own ``?output_format=`` wins.
+        default_formats = _parameter_formats(func, symbols)
+
         def wrapper(
             arctic: adb.Arctic,
             raise_if_missing: bool = True,
@@ -535,24 +625,37 @@ def symbol_provider(
             def get_symbol_data(
                 v: dict[str, str],
                 with_no_date: bool = False,
+                default_format: adb.OutputFormat | None = None,
             ) -> dict[str, pd.DataFrame]: ...
 
             @overload
             def get_symbol_data(
                 v: str | list[str],
                 with_no_date: bool = False,
+                default_format: adb.OutputFormat | None = None,
             ) -> pd.DataFrame: ...
 
             def get_symbol_data(
                 v: str | list[str] | dict[str, str],
                 with_no_date: bool = False,
+                default_format: adb.OutputFormat | None = None,
             ) -> pd.DataFrame | dict[str, Any] | None:
                 if isinstance(v, dict):
                     return {
-                        key: get_symbol_data(item, with_no_date=with_no_date)
+                        key: get_symbol_data(
+                            item,
+                            with_no_date=with_no_date,
+                            default_format=default_format,
+                        )
                         for key, item in v.items()
                     }
                 if isinstance(v, list):
+                    if default_format not in (None, adb.OutputFormat.PANDAS):
+                        raise SymbolParseError(
+                            f"{v}: a list of symbols is combined with pandas, so"
+                            f" its parameter can't be annotated as"
+                            f" {default_format.name}"  # type: ignore[union-attr]
+                        )
                     parts = [
                         get_symbol_data(item, with_no_date=with_no_date) for item in v
                     ]
@@ -578,6 +681,8 @@ def symbol_provider(
                     symbol_postfix=symbol_postfix,
                 )
                 read_kwargs = dict(symbol.kwargs)
+                if default_format is not None:
+                    read_kwargs.setdefault("output_format", default_format)
                 return_metadata = bool(read_kwargs.pop("metadata", False))
                 is_optional = bool(read_kwargs.pop("optional", False))
                 try:
@@ -635,7 +740,9 @@ def symbol_provider(
                         or "Cannot apply date range filter to symbol" in message
                         or "on pickled data" in message
                     ):
-                        return get_symbol_data(v, with_no_date=True)
+                        return get_symbol_data(
+                            v, with_no_date=True, default_format=default_format
+                        )
                     raise
                 except NoSuchVersionException as ex:
                     if not raise_if_missing or is_optional:
@@ -643,7 +750,13 @@ def symbol_provider(
                     raise ex
 
             symbols_data = {
-                k: get_symbol_data(v, with_no_date=no_date) if v is not None else v
+                k: (
+                    get_symbol_data(
+                        v, with_no_date=no_date, default_format=default_formats.get(k)
+                    )
+                    if v is not None
+                    else v
+                )
                 for k, v in requested_symbols.items()
                 if k not in orig_symbol_data
             }
@@ -668,6 +781,7 @@ def symbol_provider(
             updated=(),
         )
         _add_params(wrapper, "arctic", "start_date", "end_date")
+        setattr(wrapper, _WRAPPED, func)
 
         return wrapper
 
@@ -983,6 +1097,7 @@ def symbol_publisher(
             updated=(),
         )
         _add_params(wrapper, "arctic", "dry_run", "snapshot", "clean")  # type: ignore
+        setattr(wrapper, _WRAPPED, func)
         return wrapper
 
     return decorator

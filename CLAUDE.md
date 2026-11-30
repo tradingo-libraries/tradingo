@@ -144,8 +144,10 @@ my.task.name:
   symbols_in:                           # ArcticDB inputs → function args
     close: "prices/universe"
     # query params are read args: columns=A,B  as_of=<version>  optional=true
-    # metadata=true  output_format=POLARS|PYARROW|PANDAS (arcticdb.OutputFormat;
-    # the index becomes the first column, `__index__` when unnamed; not for lists)
+    # metadata=true  output_format=POLARS|PYARROW|PANDAS (arcticdb.OutputFormat).
+    # Without output_format the parameter's annotation picks it: pl.DataFrame ->
+    # POLARS, pa.Table -> PYARROW (also `X | None`, dict[str, X]), else pandas.
+    # Non-pandas: the index is the first column (`__index__` when unnamed); not for lists.
     bars: "prices/universe?output_format=POLARS&columns=close"
   symbols_out:                          # ArcticDB outputs (one per return value)
     - "signals/universe"
