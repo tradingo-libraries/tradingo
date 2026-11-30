@@ -173,6 +173,7 @@ my.stage.name:                          # Stage: run tasks a, b, c in one proces
 | `TP_CELERY_QUEUE` | Worker only | `tradingo` | Queue name |
 | `IG_SERVICE_*` | IG only | — | IG credentials, `demo` profile (the default) |
 | `IG_<PROFILE>_*` | IG only | — | Other IG credential profiles, e.g. `IG_PROD_USERNAME`; a task picks one with `params: {ig_profile: prod}` |
+| `IG_<ACCOUNT>_<DEMO\|PROD>_ACC_NUMBER` | IG only | — | Account profiles, e.g. `cfd_prod`: the `prod` login's credentials switched to this account number |
 | `TRADINGO_LOG_CONFIG` | No | bundled | Logging YAML dictConfig path |
 
 ## Dependency Extras

@@ -559,12 +559,156 @@ class TestIGProfiles:
         with pytest.raises(EnvProviderError):
             IGTradingConfig.for_profile("staging")
 
+    @pytest.mark.parametrize(
+        "profile, login, acc_type",
+        [
+            ("SHARES_PROD", "prod", "LIVE"),
+            ("CFD_PROD", "prod", "LIVE"),
+            ("SPREADBET_PROD", "prod", "LIVE"),
+            ("SPREADBET_DEMO", "demo", "DEMO"),
+            ("cfd_demo", "demo", "DEMO"),
+        ],
+    )
+    def test_account_profile_reuses_login(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        profile: str,
+        login: str,
+        acc_type: str,
+    ) -> None:
+        from tradingo.settings import IGTradingConfig
+
+        for k, v in self.ENV.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.setenv(f"IG_{profile.upper()}_ACC_NUMBER", "XYZ99\n")
+
+        config = IGTradingConfig.for_profile(profile)
+        assert config.username == f"{login}-user"
+        assert config.password == f"{login}-pass"
+        assert config.api_key == f"{login}-key"
+        assert (config.acc_type, config.acc_number) == (acc_type, "XYZ99")
+
+    @pytest.mark.parametrize("acc_number", [None, "", " \n"])
+    def test_account_profile_needs_its_account_number(
+        self, monkeypatch: pytest.MonkeyPatch, acc_number: str | None
+    ) -> None:
+        # Not even IG_PROD_ACC_NUMBER stands in: that is another account.
+        from tradingo.settings import EnvProviderError, IGTradingConfig
+
+        for k, v in self.ENV.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("IG_CFD_PROD_ACC_NUMBER", raising=False)
+        if acc_number is not None:
+            monkeypatch.setenv("IG_CFD_PROD_ACC_NUMBER", acc_number)
+
+        with pytest.raises(EnvProviderError, match="IG_CFD_PROD_ACC_NUMBER"):
+            IGTradingConfig.for_profile("cfd_prod")
+
+    def test_account_profile_needs_its_login(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        from tradingo.settings import EnvProviderError, IGTradingConfig
+
+        for k, v in self.ENV.items():
+            if k.startswith("IG_PROD_"):
+                monkeypatch.delenv(k, raising=False)
+            else:
+                monkeypatch.setenv(k, v)
+        monkeypatch.setenv("IG_CFD_PROD_ACC_NUMBER", "XYZ99")
+
+        with pytest.raises(EnvProviderError, match="ig_prod_"):
+            IGTradingConfig.for_profile("cfd_prod")
+
+    def test_unset_acc_number_survives_to_env(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # The CLI round-trips the config through os.environ: an unset account
+        # must not come back as "None", which the session would switch to.
+        from tradingo.settings import IGTradingConfig
+
+        for k, v in self.ENV.items():
+            monkeypatch.setenv(k, v)
+        monkeypatch.delenv("IG_SERVICE_ACC_NUMBER", raising=False)
+
+        IGTradingConfig.from_env().to_env()
+        assert IGTradingConfig.for_profile().acc_number is None
+
     @pytest.mark.parametrize("profile", ["", "service"])
     def test_invalid_profile(self, profile: str) -> None:
         from tradingo.settings import ig_profile_prefix
 
         with pytest.raises(ValueError):
             ig_profile_prefix(profile)
+
+
+class TestIGAccountSwitch:
+    """get_ig_service against a real IGService with IG's HTTP API faked."""
+
+    @staticmethod
+    def _login(
+        monkeypatch: pytest.MonkeyPatch,
+        profile: str,
+        switch: tuple[int, dict[str, Any]] = (200, {"dealingEnabled": True}),
+    ) -> tuple[Any, list[tuple[str, Any]]]:
+        """Log in as ``profile``; the login's default account is ``DEFAULT``."""
+        import json
+
+        import requests
+
+        from tradingo.sampling.ig import get_ig_service
+
+        for k, v in TestIGProfiles.ENV.items():
+            monkeypatch.setenv(k, v)
+        for k in ("IG_SERVICE_ACC_NUMBER", "IG_PROD_ACC_NUMBER"):
+            monkeypatch.delenv(k, raising=False)
+        monkeypatch.setenv("IG_CFD_DEMO_ACC_NUMBER", "CFD1")
+        monkeypatch.setenv("IG_SPREADBET_DEMO_ACC_NUMBER", "DEFAULT")
+        requests_made: list[tuple[str, Any]] = []
+
+        def request(
+            self: Any, method: str, url: str, **kwargs: Any
+        ) -> requests.Response:
+            requests_made.append((method, json.loads(kwargs["data"])))
+            response = requests.Response()
+            if method == "POST":
+                response.status_code, body = 200, {"currentAccountId": "DEFAULT"}
+                response.headers["X-SECURITY-TOKEN"] = "token-DEFAULT"
+            else:
+                response.status_code, body = switch
+                if response.status_code == 200:
+                    response.headers["X-SECURITY-TOKEN"] = "token-CFD1"
+            response._content = json.dumps(body).encode()
+            return response
+
+        monkeypatch.setattr(requests.Session, "request", request)
+        return get_ig_service(profile=profile), requests_made
+
+    def test_switches_to_the_profiles_account(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        service, made = self._login(monkeypatch, "CFD_DEMO")
+        assert [method for method, _ in made] == ["POST", "PUT"]
+        assert made[0][1]["identifier"] == "demo-user"
+        assert made[1][1] == {"accountId": "CFD1", "defaultAccount": False}
+        # The token later requests (orders included) are sent with.
+        assert service.session.headers["X-SECURITY-TOKEN"] == "token-CFD1"
+        assert service.ACC_NUMBER == "CFD1"
+
+    @pytest.mark.parametrize("profile", ["demo", "spreadbet_demo"])
+    def test_no_switch_without_account_or_when_already_on_it(
+        self, monkeypatch: pytest.MonkeyPatch, profile: str
+    ) -> None:
+        service, made = self._login(monkeypatch, profile)
+        assert [method for method, _ in made] == ["POST"]
+        assert service.session.headers["X-SECURITY-TOKEN"] == "token-DEFAULT"
+
+    def test_failed_switch_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        with pytest.raises(Exception, match="error.switch.invalid-account"):
+            self._login(
+                monkeypatch,
+                "cfd_demo",
+                switch=(400, {"errorCode": "error.switch.invalid-account"}),
+            )
 
 
 class TestSampleInstrument:
