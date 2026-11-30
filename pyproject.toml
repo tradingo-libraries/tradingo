@@ -19,7 +19,7 @@ dependencies = [
   "pyarrow>=18",
   "pytz",
   "pandera",
-  "arcticdb>=6.8.0",
+  "arcticdb[arrow]>=7.0",
   "PyYAML",
   "yfinance",
   "lxml>=6.0.3",
@@ -76,7 +76,7 @@ databento = [
 
 
 [tool.uv]
-# arcticdb (<=6.28.3) still declares pandas<3 although it reads and writes
+# arcticdb (<=7.1.1) still declares pandas<3 although it reads and writes
 # pandas-3 frames fine (pyarrow-backed strings; reads return ns datetimes).
 # Override until upstream lifts the cap. Overrides don't propagate, so every
 # downstream project that locks arcticdb repeats this.
@@ -157,6 +157,8 @@ module = [
   "ib_async.*",
   "databento",
   "databento.*",
+  "pyarrow",
+  "pyarrow.*",
   "Cython.*",
   "dash",
   "requests.exceptions",

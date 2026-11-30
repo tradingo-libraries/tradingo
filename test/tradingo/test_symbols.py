@@ -3,8 +3,10 @@ from typing import Any, cast
 
 import numpy as np
 import pandas as pd
+import polars as pl
+import pyarrow as pa
 import pytest
-from arcticdb import Arctic, LibraryOptions
+from arcticdb import Arctic, LibraryOptions, OutputFormat
 from arcticdb.exceptions import NoSuchVersionException, StreamDescriptorMismatch
 
 from tradingo.symbols import (
@@ -186,6 +188,25 @@ def test_symbol_parse_missing_param_raises() -> None:
 def test_symbol_parse_invalid_format_raises() -> None:
     with pytest.raises(SymbolParseError, match="invalid"):
         Symbol.parse("invalid-no-slash", {})
+
+
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        ("POLARS", OutputFormat.POLARS),
+        ("polars", OutputFormat.POLARS),
+        ("PyArrow", OutputFormat.PYARROW),
+        ("PANDAS", OutputFormat.PANDAS),
+    ],
+)
+def test_symbol_parse_output_format(value: str, expected: OutputFormat) -> None:
+    symbol = Symbol.parse(f"my-lib/symbol?output_format={value}&columns=A,B", {})
+    assert symbol.kwargs == {"output_format": expected, "columns": ["A", "B"]}
+
+
+def test_symbol_parse_invalid_output_format_raises() -> None:
+    with pytest.raises(SymbolParseError, match="output_format='numpy' is invalid"):
+        Symbol.parse("my-lib/symbol?output_format=numpy", {})
 
 
 # =============================================================================
@@ -1036,7 +1057,8 @@ def test_symbol_publisher_migrate_schema_union_keeps_all_columns(
     assert result["KA.SPY"].tolist()[:2] == [1.0, 2.0]
     assert result["KA.SPY"].isna().tolist() == [False, False, True, True, True]
     assert result["SMH"].tolist() == [0.0, 1.0, 3.0, 3.0, 4.0]
-    assert result["note"].tolist() == ["a", "b", None, None, None]
+    assert result["note"].tolist()[:2] == ["a", "b"]
+    assert result["note"].isna().tolist() == [False, False, True, True, True]
     assert result["SI.SPY"].tolist()[2:] == [5.0, 0.0, 7.0]
     # write, migration rewrite + update, then a single update
     assert len(lib.list_versions("union")) == 4
@@ -1119,3 +1141,175 @@ def test_symbol_publisher_dynamic_schema_warns_on_static_library(
 
     assert not arctic.get_library("static-lib").options().dynamic_schema
     assert "library static-lib was created with" in caplog.text
+
+
+# =============================================================================
+# output_format (polars / pyarrow reads)
+# =============================================================================
+
+
+@pytest.fixture
+def ten_days(arctic: Arctic) -> Any:
+    data = pd.DataFrame(
+        {"A": np.arange(10.0), "B": np.arange(10.0) * 2},
+        index=pd.date_range(
+            "2026-01-01", periods=10, tz="utc", unit="ns", name="DateTime"
+        ),
+    )
+    arctic.get_library("my-lib", create_if_missing=True).write("ten-days", data)
+    return data
+
+
+def test_symbol_provider_reads_polars(arctic: Arctic, ten_days: pd.DataFrame) -> None:
+    @symbol_provider(input_1="my-lib/ten-days?output_format=POLARS")
+    def provider(input_1: Any) -> Any:
+        return input_1
+
+    result = provider(  # type: ignore
+        arctic=arctic,
+        start_date=pd.Timestamp("2026-01-03", tz="utc"),
+        end_date=pd.Timestamp("2026-01-07", tz="utc"),
+    )
+    assert isinstance(result, pl.DataFrame)
+    assert result.columns == ["DateTime", "A", "B"]
+    assert result.schema["DateTime"] == pl.Datetime("ns", "UTC")
+    assert result["A"].to_list() == [2.0, 3.0, 4.0, 5.0, 6.0]
+
+
+def test_symbol_provider_reads_polars_columns_lowercase(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(input_1="my-lib/ten-days?output_format=polars&columns=B")
+    def provider(input_1: Any) -> Any:
+        return input_1
+
+    result = provider(arctic=arctic)  # type: ignore
+    assert isinstance(result, pl.DataFrame)
+    assert result.columns == ["DateTime", "B"]
+    assert result["B"].to_list() == (ten_days["B"]).tolist()
+
+
+def test_symbol_provider_reads_pyarrow(arctic: Arctic, ten_days: pd.DataFrame) -> None:
+    @symbol_provider(input_1="my-lib/ten-days?output_format=PYARROW")
+    def provider(input_1: Any) -> Any:
+        return input_1
+
+    result = provider(arctic=arctic)  # type: ignore
+    assert isinstance(result, pa.Table)
+    assert result.num_rows == 10
+
+
+def test_symbol_provider_output_format_in_dict(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(
+        inputs={"a": "my-lib/ten-days?output_format=POLARS", "b": "my-lib/ten-days"}  # type: ignore[arg-type]
+    )
+    def provider(inputs: dict[str, Any]) -> Any:
+        return inputs
+
+    result = provider(arctic=arctic)  # type: ignore
+    assert isinstance(result["a"], pl.DataFrame)
+    assert isinstance(result["b"], pd.DataFrame)
+
+
+def test_symbol_provider_output_format_in_overridden_symbol(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    """The format is part of the symbol string, so a per-run override sets it."""
+
+    @symbol_provider(input_1="my-lib/ten-days")
+    def provider(input_1: Any) -> Any:
+        return input_1
+
+    result = provider(arctic=arctic, input_1="my-lib/ten-days?output_format=POLARS")
+    assert isinstance(result, pl.DataFrame)
+
+
+def test_symbol_provider_passes_polars_directly(arctic: Arctic) -> None:
+    direct = pl.DataFrame({"A": [1, 2, 3]})
+
+    @symbol_provider(input_1="my-lib/symbol")
+    def provider(input_1: Any) -> Any:
+        return input_1
+
+    assert provider(arctic=arctic, input_1=direct) is direct
+
+
+def test_symbol_provider_list_rejects_polars(
+    arctic: Arctic, ten_days: pd.DataFrame
+) -> None:
+    @symbol_provider(
+        input_1=["my-lib/ten-days?output_format=POLARS", "my-lib/ten-days"]
+    )
+    def provider(input_1: pd.DataFrame) -> Any:
+        return input_1
+
+    with pytest.raises(SymbolParseError, match="output_format must be PANDAS"):
+        provider(arctic=arctic)  # type: ignore
+
+
+def test_symbol_provider_polars_optional_missing(arctic: Arctic) -> None:
+    @symbol_provider(input_1="my-lib/missing?output_format=POLARS&optional=true")
+    def provider(input_1: Any) -> Any:
+        return input_1
+
+    assert provider(arctic=arctic) is None  # type: ignore
+
+
+# =============================================================================
+# ArcticDB 7 behaviour changes
+# =============================================================================
+
+
+def test_symbols_provider_falls_back_to_pickle_with_date_range(
+    arctic: Arctic,
+) -> None:
+    """ArcticDB 7 raises SchemaException for a date_range read of pickled data."""
+    data = pd.DataFrame({"A": [1, 2]}, index=pd.Index(["x", "y"]))
+    arctic.get_library("my-lib", create_if_missing=True).write_pickle("pickled", data)
+
+    @symbol_provider(input_1="my-lib/pickled")
+    def provider(input_1: pd.DataFrame) -> Any:
+        return input_1
+
+    result = provider(  # type: ignore
+        arctic=arctic,
+        start_date=pd.Timestamp("2026-01-01", tz="utc"),
+        end_date=pd.Timestamp("2026-01-02", tz="utc"),
+    )
+    pd.testing.assert_frame_equal(result, data)
+
+
+@pytest.mark.parametrize("stored_tz", ["UTC", None])
+def test_symbol_publisher_keeps_stored_index_tz(
+    arctic: Arctic, stored_tz: str | None
+) -> None:
+    """Static schema rejects an index timezone change in ArcticDB 7 (6.x took it)."""
+    index = pd.date_range("2026-01-01", periods=4, tz="utc", unit="ns")
+    stored = pd.DataFrame({"A": [1.0, 2.0]}, index=index[:2].tz_convert(stored_tz))
+    arctic.get_library("my-lib", create_if_missing=True).write("tz", stored)
+    new_index = index[2:].tz_localize(None) if stored_tz else index[2:]
+
+    @symbol_publisher("my-lib/tz")
+    def publisher() -> Any:
+        return pd.DataFrame({"A": [3.0, 4.0]}, index=new_index)
+
+    publisher(arctic=arctic, dry_run=False)
+
+    result = arctic.get_library("my-lib").read("tz").data
+    assert str(result.index.tz) == str(stored_tz)
+    assert result["A"].tolist() == [1.0, 2.0, 3.0, 4.0]
+
+
+def test_symbol_publisher_tz_alignment_keeps_other_mismatches(arctic: Arctic) -> None:
+    index = pd.date_range("2026-01-01", periods=2, tz="utc", unit="ns")
+    lib = arctic.get_library("my-lib", create_if_missing=True)
+    lib.write("cols", pd.DataFrame({"A": [1.0]}, index=index[:1]))
+
+    @symbol_publisher("my-lib/cols")
+    def publisher() -> Any:
+        return pd.DataFrame({"B": [2.0]}, index=index[1:].tz_localize(None))
+
+    with pytest.raises(StreamDescriptorMismatch):
+        publisher(arctic=arctic, dry_run=False)
