@@ -53,8 +53,13 @@ def get_ig_service(
     """Logged-in IG session.
 
     :param profile: credential set, see ``IGTradingConfig.for_profile``: ``demo``
-        (``IG_SERVICE_*``, the default) or e.g. ``prod`` (``IG_PROD_*``). Explicit
-        ``username`` etc. override the profile's values.
+        (``IG_SERVICE_*``, the default), ``prod`` (``IG_PROD_*``), or one account of
+        either login, e.g. ``cfd_prod``. Explicit ``username`` etc. override the
+        profile's values.
+    :param acc_number: account to use, overriding the profile's. The session is
+        switched to it, for this session only (the login's default account is left
+        alone), and a failed switch raises. With neither set, the session stays on
+        the login's default account.
     :param use_rate_limiter: trading_ig's in-process token bucket. Its setup sleeps
         60/allowance (~2.1s) on login, then a further ~2.1s before every request after
         the first. It is per process, so it never throttled parallel DAG tasks against
@@ -78,6 +83,7 @@ def get_ig_service(
     times over at most 90s.
     """
     config = IGTradingConfig.for_profile(profile)
+    acc_number = acc_number or config.acc_number
 
     retryer = Retrying(
         wait=wait_exponential(multiplier=1, max=max_wait / 2)
@@ -101,12 +107,20 @@ def get_ig_service(
         password=password or config.password,
         api_key=api_key or config.api_key,
         acc_type=acc_type or config.acc_type,
-        acc_number=acc_number or config.acc_number,
+        acc_number=acc_number,
         use_rate_limiter=use_rate_limiter,
         retryer=retryer,
     )
 
-    service.create_session()
+    session = service.create_session()
+    # v2 logins ignore acc_number and open on the login's default account. IG
+    # rejects a switch to the account the session is already on.
+    if acc_number and session["currentAccountId"] != acc_number:
+        try:
+            service.switch_account(acc_number, False)
+        except Exception:
+            service.session.close()
+            raise
     return service
 
 

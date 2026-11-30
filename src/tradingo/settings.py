@@ -174,6 +174,10 @@ class EnvProvider:
             if isinstance(v, EnvProvider):
                 v.to_env(env=env)
                 continue
+            if v is None:
+                # str(None) would be read back as the string "None"
+                env.pop(f"{self.app_prefix}{k}".upper(), None)
+                continue
             env[f"{self.app_prefix}{k}".upper()] = str(v)
         return self
 
@@ -267,13 +271,41 @@ class IGTradingConfig(EnvProvider):
     ) -> "IGTradingConfig":
         """Credentials for a named IG profile.
 
-        The default ``demo`` profile is the ``IG_SERVICE_*`` variables; any other
-        profile ``<name>`` reads ``IG_<NAME>_*``, e.g. ``IG_PROD_USERNAME``.
+        * A login profile holds the credentials: the default ``demo`` is the
+          ``IG_SERVICE_*`` variables; any other ``<name>`` reads ``IG_<NAME>_*``,
+          e.g. ``IG_PROD_USERNAME``.
+        * An account profile, ``<account>_demo`` or ``<account>_prod``, is one
+          account of that login: it reuses the login's credentials and only adds
+          ``IG_<ACCOUNT>_<LOGIN>_ACC_NUMBER``, e.g. ``cfd_prod`` is ``IG_PROD_*``
+          plus ``IG_CFD_PROD_ACC_NUMBER``. The account number is required: without
+          it the session would be on the login's default account.
         """
-        return cls.from_env(app_prefix=ig_profile_prefix(profile), env=env)
+        login = ig_login_profile(profile)
+        config = cls.from_env(app_prefix=ig_profile_prefix(login), env=env)
+        prefix = ig_profile_prefix(profile)
+        if prefix == ig_profile_prefix(login):
+            return config
+
+        key = f"{prefix}_ACC_NUMBER"
+        acc_number = str((os.environ if env is None else env).get(key) or "").strip()
+        if not acc_number:
+            raise EnvProviderError(
+                f"Missing {key}: IG profile '{profile}' must name its account"
+            )
+        return dataclasses.replace(
+            config, acc_number=acc_number, app_prefix=f"{prefix}_".lower()
+        )
 
 
 DEFAULT_IG_PROFILE = "demo"
+IG_LOGIN_PROFILES = (DEFAULT_IG_PROFILE, "prod")
+
+
+def ig_login_profile(profile: str) -> str:
+    """Profile whose credentials ``profile`` logs in with: cfd_prod -> prod."""
+    profile = profile.strip().lower()
+    account, _, login = profile.rpartition("_")
+    return login if account and login in IG_LOGIN_PROFILES else profile
 
 
 def ig_profile_prefix(profile: str) -> str:

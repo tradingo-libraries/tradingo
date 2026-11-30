@@ -400,7 +400,8 @@ def adjust_position_sizes(
     :param check_market_status: skip epics whose market is not ``TRADEABLE``.
     :param max_target_age: e.g. ``"30min"``; skip trading entirely when the
         latest target row is older than this.
-    :param ig_profile: IG credential profile to trade with (``demo``/``prod``).
+    :param ig_profile: IG profile to trade with: a login (``demo``/``prod``) or one
+        of its accounts (e.g. ``cfd_demo``).
     :return: trade log indexed by UTC ``DateTime``.
     """
     service = service or get_ig_service(profile=ig_profile)
