@@ -5,6 +5,9 @@ import functools
 import inspect
 import logging
 import re
+import sys
+import types
+import typing
 from collections import defaultdict
 from collections.abc import Callable
 from typing import (
@@ -26,9 +29,9 @@ import pandas as pd
 from arcticdb.exceptions import (
     MismatchingLibraryOptions,
     NoSuchVersionException,
+    SchemaException,
     StreamDescriptorMismatch,
 )
-from arcticdb_ext.exceptions import InternalException
 
 from tradingo import telemetry
 
@@ -129,7 +132,7 @@ def _coerce_types(
             continue
         series = data[column]
         if type_name.startswith(("UTF", "ASCII")):
-            if (
+            if isinstance(series.dtype, pd.StringDtype) or (
                 series.dtype == object
                 and series.map(lambda v: pd.isna(v) or isinstance(v, str)).all()
             ):
@@ -266,10 +269,11 @@ def _union_with_stored(
 def _conform_to(stored: pd.DataFrame, data: pd.DataFrame) -> pd.DataFrame:
     """Reshape ``stored`` to the index name, columns and dtypes of ``data``.
 
-    Missing columns are null, columns ``data`` doesn't have are dropped. Object
-    columns hold ``str`` or ``None``; the strings ``"nan"`` / ``"None"`` (what
-    ``astype(str)`` makes of a missing value) become ``None``. Other columns are
-    cast numerically with unparseable values as NaN.
+    Missing columns are null, columns ``data`` doesn't have are dropped. String
+    columns (``object`` or pandas ``str``) hold ``str`` or a missing value; the
+    strings ``"nan"`` / ``"None"`` (what ``astype(str)`` makes of a missing value)
+    become missing. Other columns are cast numerically with unparseable values
+    as NaN.
     """
     conformed = stored.reindex(columns=data.columns)
     if conformed.index.nlevels == 1 and data.index.nlevels == 1:
@@ -279,24 +283,63 @@ def _conform_to(stored: pd.DataFrame, data: pd.DataFrame) -> pd.DataFrame:
     for column in data.columns:
         dtype = data[column].dtype
         values = conformed[column]
-        if pd.api.types.is_object_dtype(dtype):
+        if pd.api.types.is_object_dtype(dtype) or isinstance(dtype, pd.StringDtype):
             conformed[column] = pd.Series(
                 [
                     None if v is None or pd.isna(v) or v in _NULL_STRINGS else str(v)
                     for v in values
                 ],
                 index=conformed.index,
-                dtype=object,
+                dtype=dtype,
             )
         else:
             conformed[column] = pd.to_numeric(values, errors="coerce").astype(dtype)
     return conformed
 
 
-def _migrate_symbol(lib: adb.library.Library, sym: str, data: pd.DataFrame) -> None:
+def _align_index_tz_to_stored(
+    lib: adb.library.Library, sym: str, data: pd.DataFrame
+) -> pd.DataFrame | None:
+    """Give ``data`` the stored index's timezone.
+
+    Under static schema ArcticDB 7 rejects an update whose index timezone
+    differs from the stored one; 6.x accepted it and switched the whole stored
+    index to the new timezone. The stored timezone wins here (a naive index is
+    taken as UTC, as elsewhere in tradingo), so the values are the same and the
+    stored schema doesn't change. Returns ``None`` when there is nothing to
+    align.
+    """
+    if not isinstance(data.index, pd.DatetimeIndex):
+        return None
+    try:
+        stored = lib.read(sym, row_range=(0, 0), columns=[]).data.index
+    except NoSuchVersionException:
+        return None
+    if not isinstance(stored, pd.DatetimeIndex) or str(stored.tz) == str(data.index.tz):
+        return None
+    logger.warning(
+        "%s: index tz %s != stored %s, converting", sym, data.index.tz, stored.tz
+    )
+    index = data.index
+    if index.tz is None:
+        index = index.tz_localize("UTC")
+    data = data.copy(deep=False)
+    data.index = index.tz_convert(stored.tz)
+    return data
+
+
+def _migrate_symbol(
+    lib: adb.library.Library,
+    sym: str,
+    data: pd.DataFrame,
+    mismatch: str | None = None,
+) -> None:
     """Rewrite the stored ``sym`` in the schema of ``data``.
 
-    The previous version stays in the version history.
+    ``mismatch`` is ArcticDB's description of the difference (the rejected
+    update's error message), for the log. It is optional because
+    tradingo-sampler calls this without it. The previous version stays in the
+    version history.
     """
     stored = lib.read(sym)
     dropped = [c for c in stored.data.columns if c not in data.columns]
@@ -306,7 +349,7 @@ def _migrate_symbol(lib: adb.library.Library, sym: str, data: pd.DataFrame) -> N
         sym,
         len(stored.data.index),
         dropped,
-        getattr(lib._nvs, "last_mismatch_msg", None),
+        mismatch,
     )
     lib.write(
         sym,
@@ -318,6 +361,114 @@ def _migrate_symbol(lib: adb.library.Library, sym: str, data: pd.DataFrame) -> N
 
 class SymbolParseError(Exception):
     """raised when cant parse symbol"""
+
+
+def _parse_output_format(value: str) -> adb.OutputFormat:
+    """``?output_format=POLARS`` (any case) -> ``arcticdb.OutputFormat.POLARS``."""
+    try:
+        return adb.OutputFormat[value.upper()]
+    except KeyError:
+        raise SymbolParseError(
+            f"output_format={value!r} is invalid, expected one of"
+            f" {[f.name for f in adb.OutputFormat]}"
+        ) from None
+
+
+_WRAPPED = "__tradingo_wrapped__"
+"""Set on the decorators' wrappers to the function they wrap.
+
+Not ``__wrapped__``: ``inspect.signature`` follows that, and the wrappers'
+signatures (see ``_add_params``) must stay their own.
+"""
+
+
+def _innermost(func: Callable[..., Any]) -> Callable[..., Any]:
+    """The task function under any symbol_publisher / provider wrappers."""
+    while (inner := getattr(func, _WRAPPED, None)) is not None:
+        func = inner
+    return func
+
+
+_FORMAT_BY_TYPE = {
+    ("pandas", "DataFrame"): adb.OutputFormat.PANDAS,
+    ("polars", "DataFrame"): adb.OutputFormat.POLARS,
+    ("pyarrow", "Table"): adb.OutputFormat.PYARROW,
+}
+_FORMAT_BY_NAME = {
+    f"{alias}.{name}": fmt
+    for (module, name), fmt in _FORMAT_BY_TYPE.items()
+    for alias in (module, {"pandas": "pd", "polars": "pl", "pyarrow": "pa"}[module])
+}
+
+
+def _annotation_format(annotation: object) -> adb.OutputFormat | None:
+    """The output format a parameter's annotation asks for, if any.
+
+    ``pl.DataFrame`` -> POLARS, ``pa.Table`` -> PYARROW, ``pd.DataFrame`` ->
+    PANDAS, also inside ``X | None`` and ``dict[str, X]`` (dict inputs). A union
+    of different frame types, or anything else, asks for nothing.
+    """
+    if isinstance(annotation, str):
+        return _annotation_string_format(annotation)
+    origin = typing.get_origin(annotation)
+    args = typing.get_args(annotation)
+    if origin in (typing.Union, types.UnionType):
+        formats = {_annotation_format(a) for a in args if a is not type(None)} - {None}
+        return formats.pop() if len(formats) == 1 else None
+    if origin is dict and len(args) == 2:
+        return _annotation_format(args[1])
+    if isinstance(annotation, type):
+        key = (annotation.__module__.partition(".")[0], annotation.__name__)
+        return _FORMAT_BY_TYPE.get(key)
+    return None
+
+
+def _annotation_string_format(text: str) -> adb.OutputFormat | None:
+    """``_annotation_format`` for an annotation that couldn't be evaluated.
+
+    Recognises the spellings ``pl.DataFrame`` / ``polars.DataFrame`` (etc.),
+    optionally ``| None``, ``Optional[...]`` or ``dict[str, ...]``.
+    """
+    text = text.replace(" ", "")
+    if match := re.fullmatch(r"(?:dict|Dict)\[str,(.+)\]", text):
+        text = match.group(1)
+    if match := re.fullmatch(r"Optional\[(.+)\]", text):
+        text = match.group(1)
+    formats = {_FORMAT_BY_NAME.get(part) for part in text.split("|") if part != "None"}
+    formats.discard(None)
+    return formats.pop() if len(formats) == 1 else None
+
+
+def _parameter_formats(
+    func: Callable[..., Any], names: typing.Iterable[str]
+) -> dict[str, adb.OutputFormat]:
+    """Output formats the task function's annotations ask for, by parameter."""
+    inner = _innermost(func)
+    try:
+        hints: dict[str, object] = typing.get_type_hints(inner)
+    except Exception:  # unresolvable forward references: read them as text
+        hints = dict(getattr(inner, "__annotations__", {}))
+    formats = {}
+    for name in names:
+        if name in hints and (fmt := _annotation_format(hints[name])) is not None:
+            formats[name] = fmt
+    return formats
+
+
+def _is_frame(value: object) -> bool:
+    """Whether ``value`` is data handed in directly rather than a symbol to read.
+
+    Polars and PyArrow types are only checked when the module is already
+    imported: a value can't be one of them otherwise, and importing polars just
+    to say no would slow down every task.
+    """
+    if isinstance(value, (pd.DataFrame, pd.Series)):
+        return True
+    pl = sys.modules.get("polars")
+    if pl is not None and isinstance(value, (pl.DataFrame, pl.Series, pl.LazyFrame)):
+        return True
+    pa = sys.modules.get("pyarrow")
+    return pa is not None and isinstance(value, (pa.Table, pa.ChunkedArray))
 
 
 class Symbol(NamedTuple):
@@ -335,6 +486,13 @@ class Symbol(NamedTuple):
     ) -> Symbol:
         """
         Parse a symbol string and return a Symbol object.
+
+        Query parameters are read arguments: ``as_of`` (version), ``columns``
+        (comma separated), ``metadata`` / ``optional`` (flags) and
+        ``output_format`` (``PANDAS``, ``POLARS`` or ``PYARROW``, any case,
+        mapped to ``arcticdb.OutputFormat``; without it ``symbol_provider``
+        reads the type the parameter is annotated with). Others pass through as
+        strings.
         """
 
         string_kwargs = {k: str(v) for k, v in kwargs.items()}
@@ -365,6 +523,8 @@ class Symbol(NamedTuple):
                 kwargs[key] = list(kwargs[key].split(","))
             if key in ("metadata", "optional"):
                 kwargs[key] = str(value).lower() in ("true", "1")
+            if key == "output_format":
+                kwargs[key] = _parse_output_format(value)
 
         return cls(lib, symbol_prefix + sym + symbol_postfix, kwargs)
 
@@ -414,6 +574,7 @@ def lib_provider(
             updated=(),
         )
         _add_params(wrapper, "arctic")
+        setattr(wrapper, _WRAPPED, func)
         return wrapper
 
     return decorator
@@ -440,6 +601,10 @@ def symbol_provider(
     def decorator(
         func: Callable[P, ROpt],
     ) -> SymbolProvided[P, ROpt]:
+        # Reads default to the type each parameter is annotated with; a
+        # symbol's own ``?output_format=`` wins.
+        default_formats = _parameter_formats(func, symbols)
+
         def wrapper(
             arctic: adb.Arctic,
             raise_if_missing: bool = True,
@@ -452,9 +617,7 @@ def symbol_provider(
             requested_symbols = symbols.copy()
 
             for symbol in symbols:
-                if symbol in kwargs and isinstance(
-                    kwargs[symbol], (pd.DataFrame, pd.Series)
-                ):
+                if symbol in kwargs and _is_frame(kwargs[symbol]):
                     orig_symbol_data[symbol] = kwargs.pop(symbol)
                 if symbol in kwargs and isinstance(kwargs[symbol], str):
                     assert isinstance(kwargs[symbol], str)
@@ -466,32 +629,48 @@ def symbol_provider(
             def get_symbol_data(
                 v: dict[str, str],
                 with_no_date: bool = False,
+                default_format: adb.OutputFormat | None = None,
             ) -> dict[str, pd.DataFrame]: ...
 
             @overload
             def get_symbol_data(
                 v: str | list[str],
                 with_no_date: bool = False,
+                default_format: adb.OutputFormat | None = None,
             ) -> pd.DataFrame: ...
 
             def get_symbol_data(
                 v: str | list[str] | dict[str, str],
                 with_no_date: bool = False,
+                default_format: adb.OutputFormat | None = None,
             ) -> pd.DataFrame | dict[str, Any] | None:
                 if isinstance(v, dict):
                     return {
-                        key: get_symbol_data(item, with_no_date=with_no_date)
+                        key: get_symbol_data(
+                            item,
+                            with_no_date=with_no_date,
+                            default_format=default_format,
+                        )
                         for key, item in v.items()
                     }
                 if isinstance(v, list):
-                    multidata = pd.concat(
-                        (
-                            get_symbol_data(item, with_no_date=with_no_date)
-                            for item in v
-                        ),
-                        axis=1,
-                        keys=v,
-                    )
+                    if default_format not in (None, adb.OutputFormat.PANDAS):
+                        raise SymbolParseError(
+                            f"{v}: a list of symbols is combined with pandas, so"
+                            f" its parameter can't be annotated as"
+                            f" {default_format.name}"  # type: ignore[union-attr]
+                        )
+                    parts = [
+                        get_symbol_data(item, with_no_date=with_no_date) for item in v
+                    ]
+                    for item, part in zip(v, parts, strict=True):
+                        if part is not None and not isinstance(part, pd.DataFrame):
+                            raise SymbolParseError(
+                                f"{item}: a list of symbols is combined with pandas,"
+                                f" so output_format must be PANDAS, not"
+                                f" {type(part).__module__}.{type(part).__name__}"
+                            )
+                    multidata = pd.concat(parts, axis=1, keys=v)
                     columns = multidata.columns.get_level_values(1).drop_duplicates(
                         keep="first"
                     )
@@ -506,6 +685,8 @@ def symbol_provider(
                     symbol_postfix=symbol_postfix,
                 )
                 read_kwargs = dict(symbol.kwargs)
+                if default_format is not None:
+                    read_kwargs.setdefault("output_format", default_format)
                 return_metadata = bool(read_kwargs.pop("metadata", False))
                 is_optional = bool(read_kwargs.pop("optional", False))
                 try:
@@ -539,6 +720,13 @@ def symbol_provider(
                     if return_metadata:
                         return item.metadata  # type: ignore[no-any-return]
                     data = item.data
+                    if read_kwargs.get("output_format", adb.OutputFormat.PANDAS) != (
+                        adb.OutputFormat.PANDAS
+                    ):
+                        # polars.DataFrame / pyarrow.Table, as ArcticDB returns
+                        # it: the index is the first column (``__index__`` when
+                        # unnamed), with the stored timezone.
+                        return data  # type: ignore[no-any-return]
                     assert isinstance(data, pd.DataFrame)
                     if (
                         not with_no_date
@@ -547,21 +735,32 @@ def symbol_provider(
                     ):
                         data.index = data.index.tz_localize("UTC")
                     return data
-                except InternalException as ex:
-                    if (
-                        "The data for this symbol is pickled" in ex.args[0]
-                        or "Cannot apply date range filter to symbol" in ex.args[0]
-                        or "on pickled data" in ex.args[0]
+                except SchemaException as ex:
+                    # ArcticDB 7 raises SchemaException (6.x: InternalException)
+                    # for a date_range read of pickled or non-timestamp data.
+                    message = str(ex)
+                    if not with_no_date and (
+                        "The data for this symbol is pickled" in message
+                        or "Cannot apply date range filter to symbol" in message
+                        or "on pickled data" in message
                     ):
-                        return get_symbol_data(v, with_no_date=True)
-                    raise ex
+                        return get_symbol_data(
+                            v, with_no_date=True, default_format=default_format
+                        )
+                    raise
                 except NoSuchVersionException as ex:
                     if not raise_if_missing or is_optional:
                         return None
                     raise ex
 
             symbols_data = {
-                k: get_symbol_data(v, with_no_date=no_date) if v is not None else v
+                k: (
+                    get_symbol_data(
+                        v, with_no_date=no_date, default_format=default_formats.get(k)
+                    )
+                    if v is not None
+                    else v
+                )
                 for k, v in requested_symbols.items()
                 if k not in orig_symbol_data
             }
@@ -586,6 +785,7 @@ def symbol_provider(
             updated=(),
         )
         _add_params(wrapper, "arctic", "start_date", "end_date")
+        setattr(wrapper, _WRAPPED, func)
 
         return wrapper
 
@@ -820,22 +1020,31 @@ def symbol_publisher(
                                 cleaned.add((lib_name, sym))
                             if migrate_schema == "union":
                                 data = _union_with_stored(lib, sym, data)
-                            update = functools.partial(
-                                lib.update,
-                                sym,
-                                data,
-                                upsert=True,
-                                date_range=(data.index[0], data.index[-1]),
-                                metadata=write_metadata,
-                                **params,
-                            )
+
+                            def update(frame: pd.DataFrame) -> adb.VersionedItem:
+                                return lib.update(
+                                    sym,
+                                    frame,
+                                    upsert=True,
+                                    date_range=(frame.index[0], frame.index[-1]),
+                                    metadata=write_metadata,
+                                    **params,
+                                )
+
                             try:
-                                result = update()
-                            except StreamDescriptorMismatch:
+                                try:
+                                    result = update(data)
+                                except StreamDescriptorMismatch:
+                                    aligned = _align_index_tz_to_stored(lib, sym, data)
+                                    if aligned is None:
+                                        raise
+                                    data = aligned
+                                    result = update(data)
+                            except StreamDescriptorMismatch as ex:
                                 if not migrate_schema:
                                     raise
-                                _migrate_symbol(lib, sym, data)
-                                result = update()
+                                _migrate_symbol(lib, sym, data, str(ex))
+                                result = update(data)
                         elif write_pickle:
                             result = lib.write_pickle(
                                 sym,
@@ -892,6 +1101,7 @@ def symbol_publisher(
             updated=(),
         )
         _add_params(wrapper, "arctic", "dry_run", "snapshot", "clean")  # type: ignore
+        setattr(wrapper, _WRAPPED, func)
         return wrapper
 
     return decorator

@@ -22,12 +22,12 @@ cdef inline double mark(double price, double avg_open_price, double position):
 @cython.boundscheck(False)
 @cython.wraparound(False)
 cpdef compute_backtest(
-    double[:] trades,
-    double[:] bid,
-    double[:] ask,
-    double[:] stop_limit,
-    double[:] stop_loss,
-    double[:] dividends,
+    const double[:] trades,
+    const double[:] bid,
+    const double[:] ask,
+    const double[:] stop_limit,
+    const double[:] stop_loss,
+    const double[:] dividends,
 ):
 
     cdef size_t num_days = trades.shape[0]
