@@ -472,16 +472,57 @@ def _is_frame(value: object) -> bool:
     )
 
 
+PolarsToPandasMode = Literal["zero_copy", "numpy_zero_copy", "copy"]
+
+
+def polars_to_pandas(
+    df: pl.DataFrame, mode: PolarsToPandasMode = "copy"
+) -> pd.DataFrame:
+    """Convert ``df`` to pandas, sharing column buffers where ``mode`` allows.
+
+    - ``"copy"``: ``df.to_pandas()``. Every column is copied (pyarrow
+      consolidates same-dtype columns into 2-D blocks).
+    - ``"numpy_zero_copy"``: ``to_pandas(split_blocks=True)``. NumPy dtypes;
+      numeric and datetime columns without nulls share polars' buffers.
+      Columns with nulls are copied (ints with nulls become ``float64``, as with
+      ``"copy"``), so the result equals the ``"copy"`` one.
+    - ``"zero_copy"``: ``to_pandas(use_pyarrow_extension_array=True)``. Numeric
+      columns (with or without nulls) and tz-aware datetimes share buffers, but
+      dtypes are pyarrow extension types (``double[pyarrow]``, ...), which
+      ArcticDB 7 refuses to write: use ``"numpy_zero_copy"`` to publish.
+
+    Strings are copied in every mode (polars ``Utf8View`` -> ``large_string``).
+    Shared columns are read-only views of ``df``, which is never modified:
+    replacing a whole column (``frame[col] = ...``) or any operation returning
+    a new frame works, but element-wise in-place assignment (``.loc``/``.iloc``
+    setitem) raises ``ValueError`` under pandas 3.1 -- ``.copy()`` first.
+    """
+    if mode == "copy":
+        return df.to_pandas()
+    if mode == "numpy_zero_copy":
+        return df.to_pandas(split_blocks=True)
+    if mode == "zero_copy":
+        return df.to_pandas(use_pyarrow_extension_array=True)
+    raise ValueError(f"unknown polars_to_pandas mode: {mode!r}")
+
+
 def _published_frame(data: Any) -> Any:
     """A returned ``polars.DataFrame`` as the pandas frame to publish.
 
     The inverse of a polars read: a leading date or datetime column becomes the
     index (unnamed if it is ``__index__``), and nulls become missing values.
     Anything else is returned as it is.
+
+    The conversion is ``polars_to_pandas(..., "numpy_zero_copy")``: null-free
+    numeric and datetime columns are published straight from polars' buffers.
+    ArcticDB can't take the polars frame itself here: ``Library.update`` (used
+    for every DatetimeIndex frame) has no Arrow ``index_column``, Arrow writes
+    store null ints as 0, reject microsecond timestamps (polars' default), and
+    name the index ``__index__``, which later pandas updates refuse.
     """
     if not isinstance(data, pl.DataFrame):
         return data
-    frame = data.to_pandas()
+    frame = polars_to_pandas(data, "numpy_zero_copy")
     if not data.width or data.dtypes[0] not in (pl.Datetime, pl.Date):
         return frame
     name = data.columns[0]
@@ -873,7 +914,9 @@ def symbol_publisher(
     """Publish the frames ``func`` returns to ``symbols``.
 
     Frames are pandas or polars. A polars frame is converted before anything
-    else: its leading date or datetime column, if any, becomes the index.
+    else (without copying null-free numeric/datetime columns, see
+    ``polars_to_pandas``): its leading date or datetime column, if any, becomes
+    the index.
 
     ``coerce_*`` bend the published frame to the stored schema. ``migrate_schema``
     goes the other way for functions with a fixed output schema: when an update
