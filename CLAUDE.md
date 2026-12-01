@@ -150,6 +150,7 @@ my.task.name:
     # Non-pandas: the index is the first column (`__index__` when unnamed); not for lists.
     bars: "prices/universe?output_format=POLARS&columns=close"
   symbols_out:                          # ArcticDB outputs (one per return value)
+    # pandas or polars; a polars frame's leading date/datetime column is the index
     - "signals/universe"
   params:                               # Extra kwargs passed to function
     speed1: 16

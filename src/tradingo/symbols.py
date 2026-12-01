@@ -5,7 +5,6 @@ import functools
 import inspect
 import logging
 import re
-import sys
 import types
 import typing
 from collections import defaultdict
@@ -26,6 +25,8 @@ from urllib.parse import parse_qsl, urlparse
 import arcticdb as adb
 import numpy as np
 import pandas as pd
+import polars as pl
+import pyarrow as pa
 from arcticdb.exceptions import (
     MismatchingLibraryOptions,
     NoSuchVersionException,
@@ -456,19 +457,39 @@ def _parameter_formats(
 
 
 def _is_frame(value: object) -> bool:
-    """Whether ``value`` is data handed in directly rather than a symbol to read.
+    """Whether ``value`` is data handed in directly rather than a symbol to read."""
+    return isinstance(
+        value,
+        (
+            pd.DataFrame,
+            pd.Series,
+            pl.DataFrame,
+            pl.Series,
+            pl.LazyFrame,
+            pa.Table,
+            pa.ChunkedArray,
+        ),
+    )
 
-    Polars and PyArrow types are only checked when the module is already
-    imported: a value can't be one of them otherwise, and importing polars just
-    to say no would slow down every task.
+
+def _published_frame(data: Any) -> Any:
+    """A returned ``polars.DataFrame`` as the pandas frame to publish.
+
+    The inverse of a polars read: a leading date or datetime column becomes the
+    index (unnamed if it is ``__index__``), and nulls become missing values.
+    Anything else is returned as it is.
     """
-    if isinstance(value, (pd.DataFrame, pd.Series)):
-        return True
-    pl = sys.modules.get("polars")
-    if pl is not None and isinstance(value, (pl.DataFrame, pl.Series, pl.LazyFrame)):
-        return True
-    pa = sys.modules.get("pyarrow")
-    return pa is not None and isinstance(value, (pa.Table, pa.ChunkedArray))
+    if not isinstance(data, pl.DataFrame):
+        return data
+    frame = data.to_pandas()
+    if not data.width or data.dtypes[0] not in (pl.Datetime, pl.Date):
+        return frame
+    name = data.columns[0]
+    frame = frame.set_index(name)
+    frame.index = pd.DatetimeIndex(frame.index).rename(
+        None if name == "__index__" else name
+    )
+    return frame
 
 
 class Symbol(NamedTuple):
@@ -851,6 +872,9 @@ def symbol_publisher(
 ) -> Callable[[Callable[P, R]], PublishedFunction[P, R]]:
     """Publish the frames ``func`` returns to ``symbols``.
 
+    Frames are pandas or polars. A polars frame is converted before anything
+    else: its leading date or datetime column, if any, becomes the index.
+
     ``coerce_*`` bend the published frame to the stored schema. ``migrate_schema``
     goes the other way for functions with a fixed output schema: when an update
     is rejected because the stored schema differs, the stored history is
@@ -945,6 +969,8 @@ def symbol_publisher(
                     formatted_symbols = tuple(template.format(*s) for s in symbols_)
                 else:
                     formatted_symbols = symbols
+
+                batch = tuple(_published_frame(data) for data in batch)
 
                 if dry_run:
                     for data, symbol in zip(batch, formatted_symbols, strict=True):
