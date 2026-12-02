@@ -252,3 +252,15 @@ def one_row_frame(**kwargs: object) -> pd.DataFrame:
         {"a": [1.0]},
         index=pd.DatetimeIndex(["2026-01-01"], tz="UTC", name="DateTime"),
     )
+
+
+def make_frame() -> Any:
+    import pandas as pd
+
+    return pd.DataFrame(
+        {"x": [1.0, 2.0]}, index=pd.date_range("2024-01-01", periods=2, tz="UTC")
+    )
+
+
+def passthrough(frame: Any) -> Any:
+    return frame
