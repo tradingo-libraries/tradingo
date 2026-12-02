@@ -8,7 +8,7 @@ import logging
 import re
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import (
     FIRST_COMPLETED,
     Future,
@@ -113,11 +113,13 @@ class Task:
         )(function)
 
         if self.symbols_in:
+            # copy: the task's own load_args must survive to be serialised
+            load_args = dict(self.load_args)
             function = symbols.symbol_provider(
-                symbol_prefix=self.load_args.pop("symbol_prefix", ""),
-                no_date=self.load_args.pop("no_date", None),
+                symbol_prefix=load_args.pop("symbol_prefix", ""),
+                no_date=load_args.pop("no_date", None),
                 **self.symbols_in,
-                **self.load_args,
+                **load_args,
             )(function)
 
         self._cached_function = function
@@ -241,6 +243,11 @@ class Stage(Task):
         )
         self._tasks = tasks
 
+    @property
+    def subtasks(self) -> list[Task]:
+        """The grouped tasks, in execution order."""
+        return self._tasks
+
     def __repr__(self) -> str:
         subtask_names = [t.name for t in self._tasks]
         return f"Stage(name='{self.name}', tasks={subtask_names})"
@@ -303,6 +310,7 @@ def generate_batch_schedule(
     batch_mode: BatchMode,
     full_start: pd.Timestamp,
     full_end: pd.Timestamp,
+    target_names: Collection[str] | None = None,
 ) -> list[tuple[str, pd.Timestamp, pd.Timestamp]]:
     """Generate an ordered ``(task_name, start, end)`` execution schedule.
 
@@ -312,6 +320,7 @@ def generate_batch_schedule(
         batch_mode: One of STEPPED, TASK, DEPS_FIRST.
         full_start: Original start_date (used in deps-first mode).
         full_end: Original end_date (used in deps-first mode).
+        target_names: Tasks chunked in deps-first mode (default: the last one).
     """
     if batch_mode == BatchMode.STEPPED:
         return [(t, start, end) for start, end in intervals for t in task_names]
@@ -320,12 +329,13 @@ def generate_batch_schedule(
         return [(t, start, end) for t in task_names for start, end in intervals]
 
     if batch_mode == BatchMode.DEPS_FIRST:
-        target = task_names[-1]
-        deps = task_names[:-1]
+        targets = set(target_names or task_names[-1:])
         schedule: list[tuple[str, pd.Timestamp, pd.Timestamp]] = [
-            (dep, full_start, full_end) for dep in deps
+            (dep, full_start, full_end) for dep in task_names if dep not in targets
         ]
-        schedule.extend((target, s, e) for s, e in intervals)
+        schedule.extend(
+            (t, s, e) for t in task_names if t in targets for s, e in intervals
+        )
         return schedule
 
     raise ValueError(f"Unknown batch mode: {batch_mode}")
@@ -379,6 +389,35 @@ def _topo_sort_tasks(tasks: list[Task], member_names: set[str]) -> list[Task]:
 # Timestamps are None for non-batched (single-task) modes.
 Step = tuple[str, pd.Timestamp | None, pd.Timestamp | None]
 
+# Celery's result backend client is shared and not thread safe: several DAG runs
+# can be dispatching from their own threads in one process.
+_CELERY_LOCK = threading.Lock()
+_CELERY_POLL_SECONDS = 0.1
+# consecutive failed result polls before a run is given up (about a minute)
+_CELERY_MAX_POLL_ERRORS = 600
+
+
+def _skippable_steps(
+    step_deps: dict[Step, set[Step]],
+    skip: Callable[[Step], bool],
+) -> set[Step]:
+    """Steps ``skip`` accepts whose upstream steps are all skipped as well."""
+    skipped: set[Step] = set()
+    visited: set[Step] = set()
+
+    def _visit(step: Step) -> None:
+        if step in visited:
+            return
+        visited.add(step)
+        for dep in step_deps[step]:
+            _visit(dep)
+        if step_deps[step] <= skipped and skip(step):
+            skipped.add(step)
+
+    for step in step_deps:
+        _visit(step)
+    return skipped
+
 
 class DAGRun:
     """Live handle to a running DAG dispatch.
@@ -418,6 +457,10 @@ class DAGRun:
         self._failed: dict[Step, BaseException] = {}
         self._done_event = threading.Event()
         self._errors: list[BaseException] = []
+        self._task_ids: dict[Step, str] = {}
+        self._stop_event = threading.Event()
+        # held while a step is submitted, so stop() can't miss one
+        self._dispatch_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Internal callbacks (called by the dispatch thread)
@@ -427,6 +470,8 @@ class DAGRun:
         with self._lock:
             self._not_started.discard(step)
             self._submitted[step] = result
+            if task_id := getattr(result, "id", None):
+                self._task_ids[step] = task_id
 
     def _on_completed(self, step: Step) -> None:
         with self._lock:
@@ -435,6 +480,7 @@ class DAGRun:
 
     def _on_failed(self, step: Step, exc: BaseException) -> None:
         with self._lock:
+            self._not_started.discard(step)
             self._submitted.pop(step, None)
             self._failed[step] = exc
         self._errors.append(exc)
@@ -450,6 +496,16 @@ class DAGRun:
     def is_done(self) -> bool:
         """True once the dispatch loop has finished (all steps terminal)."""
         return self._done_event.is_set()
+
+    @property
+    def stop_requested(self) -> bool:
+        """True once :meth:`stop` has been called."""
+        return self._stop_event.is_set()
+
+    @property
+    def errors(self) -> list[BaseException]:
+        """Errors collected so far: failed steps and dispatch failures."""
+        return list(self._errors)
 
     def summary(self) -> dict[str, int]:
         """Snapshot of step counts by state."""
@@ -476,15 +532,23 @@ class DAGRun:
                     status = "SUBMITTED"
                 else:
                     status = "PENDING"
-                handle = self._submitted.get(step)
+                error = self._failed.get(step)
                 row: dict[str, Any] = {
                     "index": idx,
                     "task_name": task_name,
                     "start_date": start,
                     "end_date": end,
                     "status": status,
-                    "task_id": (
-                        getattr(handle, "id", None) if handle is not None else None
+                    "task_id": self._task_ids.get(step),
+                    "error": (
+                        f"{type(error).__name__}: {error}"
+                        if error is not None
+                        else None
+                    ),
+                    "traceback": (
+                        "\n".join(getattr(error, "__notes__", [])) or None
+                        if error is not None
+                        else None
                     ),
                 }
                 rows.append(row)
@@ -505,13 +569,17 @@ class DAGRun:
     def stop(self) -> int:
         """Cancel or revoke all in-flight tasks. Returns number of tasks stopped.
 
+        No further Celery steps are dispatched once this has been called.
+
         For thread/process pool tasks calls ``Future.cancel()`` (only
         effective for tasks not yet started).  For Celery tasks revokes via
         the Celery control API.  Also marks stopped steps in the execution
         plan (if one exists) so ``--recover`` will retry them.
         """
-        with self._lock:
-            submitted = list(self._submitted.items())
+        with self._dispatch_lock:
+            self._stop_event.set()
+            with self._lock:
+                submitted = list(self._submitted.items())
         stopped = 0
         for step, handle in submitted:
             if handle is None:
@@ -523,6 +591,7 @@ class DAGRun:
 
                 celery_app = require_celery()
                 celery_app.control.revoke(handle.id, terminate=True)
+                self._on_failed(step, RuntimeError("stopped"))
             if self.plan is not None:
                 idx = self._step_index.get(step)
                 if idx is not None:
@@ -1298,14 +1367,160 @@ class DAG(dict[str, Task]):
 
         return dag_run
 
+    def select_tasks(
+        self,
+        task_name: str | Sequence[str],
+        run_dependencies: bool | int,
+        skip_deps: re.Pattern[str] | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Return ``(targets, runnable)`` for one or several target tasks.
+
+        ``runnable`` is every task a run of the targets covers (with
+        ``run_dependencies`` as in :meth:`run`), in topological order.
+        """
+        targets = [task_name] if isinstance(task_name, str) else list(task_name)
+        if not targets:
+            raise ValueError("At least one task is required.")
+        if unknown := [t for t in targets if t not in self]:
+            raise ValueError(f"{', '.join(unknown)} is not a task in the DAG.")
+        runnable: set[str] = set()
+        for target in targets:
+            runnable |= self._collect_runnable_tasks(
+                target, run_dependencies, skip_deps
+            )
+        return targets, self._topo_sort_runnable(runnable)
+
+    def _upstream_names(self, names: list[str]) -> dict[str, list[str]]:
+        """Direct dependencies of each of ``names`` that are also in ``names``."""
+        included = set(names)
+        return {
+            name: [dep.name for dep in self[name].dependencies if dep.name in included]
+            for name in names
+        }
+
+    def _dispatch_celery(
+        self,
+        celery_app: Any,
+        dag_run: DAGRun,
+        step_deps: dict[Step, set[Step]],
+        step_kwargs: Callable[[Step], dict[str, Any]],
+        completed: set[Step],
+    ) -> None:
+        """Send steps to Celery as their upstream steps succeed, until none is left.
+
+        A failed step blocks everything downstream of it; independent steps
+        carry on.  Failures are collected on ``dag_run``, never raised.
+        """
+        from tradingo.worker import QUEUE, serialize_task
+
+        plan = dag_run.plan
+        step_index = dag_run._step_index
+
+        # Reverse dependency map and blocked-count for O(1) ready-check.
+        reverse_deps: dict[Step, list[Step]] = {s: [] for s in step_deps}
+        blocked_count: dict[Step, int] = {}
+        for step, deps in step_deps.items():
+            active = deps - completed
+            blocked_count[step] = len(active)
+            for dep in active:
+                reverse_deps[dep].append(step)
+
+        pending: dict[Step, Any] = {}
+        poll_errors = 0
+
+        def _mark(step: Step, status: str) -> None:
+            if plan is not None:
+                plan.mark_step(step_index[step], status)
+
+        def _submit(step: Step) -> None:
+            with dag_run._dispatch_lock:
+                if dag_run.stop_requested:
+                    return
+                try:
+                    task_spec = serialize_task(self[step[0]])
+                    kwargs = step_kwargs(step)
+                    with _CELERY_LOCK:
+                        result = celery_app.send_task(
+                            "tradingo.run_task",
+                            args=[task_spec, kwargs],
+                            queue=QUEUE,
+                        )
+                except Exception as exc:
+                    dag_run._on_failed(step, exc)
+                    _mark(step, "FAILED")
+                    return
+                dag_run._on_submitted(step, result)
+            pending[step] = result
+            if plan is not None:
+                plan.mark_step_submitted(step_index[step], result.id)
+            logger.info("Submitted %s [%s -> %s] to Celery queue '%s'", *step, QUEUE)
+
+        try:
+            for step in step_deps:
+                if blocked_count[step] == 0 and step not in completed:
+                    _submit(step)
+
+            while pending and not dag_run.stop_requested:
+                for step, result in list(pending.items()):
+                    if dag_run.stop_requested:
+                        break
+                    try:
+                        with _CELERY_LOCK:
+                            if not result.ready():
+                                continue
+                            error: Any = None
+                            if getattr(result, "state", None) == "REVOKED":
+                                error = RuntimeError("revoked")
+                            elif result.failed():
+                                error = result.result
+                                if not isinstance(error, Exception):
+                                    error = Exception(str(error))
+                                if trace := getattr(result, "traceback", None):
+                                    error.add_note(str(trace))
+                        poll_errors = 0
+                    except Exception:
+                        poll_errors += 1
+                        if poll_errors >= _CELERY_MAX_POLL_ERRORS:
+                            raise
+                        logger.warning("Could not poll %s", step[0], exc_info=True)
+                        continue
+
+                    del pending[step]
+                    if error is not None:
+                        logger.error("Step %s [%s -> %s] failed: %s", *step, error)
+                        dag_run._on_failed(step, error)
+                        _mark(step, "FAILED")
+                        continue
+
+                    logger.info("Step %s [%s -> %s] completed", *step)
+                    dag_run._on_completed(step)
+                    completed.add(step)
+                    _mark(step, "SUCCESS")
+                    for downstream in reverse_deps[step]:
+                        blocked_count[downstream] -= 1
+                        if (
+                            blocked_count[downstream] == 0
+                            and downstream not in completed
+                        ):
+                            _submit(downstream)
+
+                if pending:
+                    time.sleep(_CELERY_POLL_SECONDS)
+        except Exception as exc:
+            logger.exception("Celery dispatch failed")
+            dag_run._errors.append(exc)
+        finally:
+            dag_run._mark_done()
+
     def run_celery(
         self,
-        task_name: str,
+        task_name: str | Sequence[str],
         run_dependencies: bool | int,
         broker_url: str | None = None,
         skip_deps: re.Pattern[str] | None = None,
         force_rerun: bool = False,
         background: bool = False,
+        skip: Callable[[Step], bool] | None = None,
         **kwargs: object,
     ) -> DAGRun:
         """Dispatch tasks to Celery workers with topology-preserving dispatch.
@@ -1314,101 +1529,60 @@ class DAG(dict[str, Task]):
         instead of a local thread.  Requires the ``[worker]`` extra and
         ``TP_CELERY_BROKER_URL`` / ``TP_ARCTIC_URI`` on all worker nodes.
 
+        ``task_name`` may be several tasks; shared dependencies run once.
+        Steps for which ``skip`` returns True count as already done, unless
+        something upstream of them runs.
+
         Workers are started separately::
 
             celery -A tradingo.worker worker -Q tradingo --concurrency=4
         """
-        from tradingo.worker import (
-            QUEUE,
-            require_celery,
-            serialize_kwargs,
-            serialize_task,
-        )
+        from tradingo.worker import require_celery, serialize_kwargs
 
         celery_app = require_celery()
         if broker_url:
             celery_app.conf.broker_url = broker_url
 
-        runnable = self._collect_runnable_tasks(task_name, run_dependencies, skip_deps)
-        sorted_names = self._topo_sort_runnable(runnable)
+        _, names = self.select_tasks(task_name, run_dependencies, skip_deps)
+        upstream = self._upstream_names(names)
         step_index: dict[Step, int] = {
-            (name, None, None): i for i, name in enumerate(sorted_names)
+            (name, None, None): i for i, name in enumerate(names)
         }
-        dag_run = DAGRun(plan=None, step_index=step_index, already_completed=set())
-
-        in_degree: dict[str, int] = {name: 0 for name in runnable}
-        dependents: dict[str, list[str]] = {name: [] for name in runnable}
-        for name in runnable:
-            for dep in self[name].dependencies:
-                if dep.name in runnable:
-                    in_degree[name] += 1
-                    dependents[dep.name].append(name)
+        step_deps: dict[Step, set[Step]] = {
+            (name, None, None): {(up, None, None) for up in upstream[name]}
+            for name in names
+        }
+        completed = _skippable_steps(step_deps, skip) if skip else set()
+        dag_run = DAGRun(plan=None, step_index=step_index, already_completed=completed)
 
         serialized_kwargs = serialize_kwargs(dict(kwargs))
 
         def _execute() -> None:
-            # pending maps task name → Celery AsyncResult
-            pending: dict[str, Any] = {}
-            errors: list[Exception] = []
-
-            def _submit(name: str) -> None:
-                task_spec = serialize_task(self[name])
-                result = celery_app.send_task(
-                    "tradingo.run_task",
-                    args=[task_spec, serialized_kwargs],
-                    queue=QUEUE,
-                )
-                pending[name] = result
-                dag_run._on_submitted((name, None, None), result)
-                logger.info("Submitted %s to Celery queue '%s'", name, QUEUE)
-
-            for name in [n for n, d in in_degree.items() if d == 0]:
-                _submit(name)
-
-            while pending:
-                for name in list(pending):
-                    result = pending[name]
-                    if not result.ready():
-                        continue
-                    del pending[name]
-                    if result.failed():
-                        exc = result.result
-                        logger.error("Task %s failed: %s", name, exc)
-                        err = exc if isinstance(exc, Exception) else Exception(str(exc))
-                        dag_run._on_failed((name, None, None), err)
-                        errors.append(err)
-                    else:
-                        logger.info("Task %s completed", name)
-                        dag_run._on_completed((name, None, None))
-                        for dep_name in dependents[name]:
-                            in_degree[dep_name] -= 1
-                            if in_degree[dep_name] == 0:
-                                _submit(dep_name)
-
-                if pending:
-                    time.sleep(0.5)
-
-            dag_run._mark_done()
-            if errors:
-                raise ExceptionGroup(f"{len(errors)} task(s) failed on Celery", errors)
+            self._dispatch_celery(
+                celery_app,
+                dag_run,
+                step_deps,
+                lambda _step: serialized_kwargs,
+                completed,
+            )
 
         if background:
-
-            def _bg() -> None:
-                try:
-                    _execute()
-                except Exception:
-                    pass  # errors already captured in dag_run._errors
-
-            threading.Thread(target=_bg, daemon=True, name=f"dag-{task_name}").start()
+            threading.Thread(
+                target=_execute, daemon=True, name=f"dag-{names[-1]}"
+            ).start()
         else:
             _execute()
+            if errors := dag_run.errors:
+                raise ExceptionGroup(
+                    f"{len(errors)} task(s) failed on Celery",
+                    cast(list[Exception], errors),
+                )
 
         return dag_run
 
     def run_batched_celery(
         self,
-        task_name: str,
+        task_name: str | Sequence[str],
         run_dependencies: bool | int,
         batch_interval: pd.Timedelta,
         batch_mode: str = "stepped",
@@ -1416,6 +1590,7 @@ class DAG(dict[str, Task]):
         skip_deps: re.Pattern[str] | None = None,
         recover: bool = False,
         config_path: str | None = None,
+        skip: Callable[[Step], bool] | None = None,
         **kwargs: object,
     ) -> DAGRun:
         """Dispatch batched time-chunk tasks to Celery workers.
@@ -1434,17 +1609,13 @@ class DAG(dict[str, Task]):
           the next interval only starts once all tasks for the current
           interval are done.
         - DEPS_FIRST: upstream tasks run across the full date range first,
-          then the target task runs chunked.
+          then the target task(s) run chunked.
 
         ``clean`` is forwarded only for the first chunk of each task;
         subsequent chunks strip it so they append rather than overwrite.
+        ``task_name`` and ``skip`` are as for :meth:`run_celery`.
         """
-        from tradingo.worker import (
-            QUEUE,
-            require_celery,
-            serialize_kwargs,
-            serialize_task,
-        )
+        from tradingo.worker import require_celery, serialize_kwargs
 
         celery_app = require_celery()
         if broker_url:
@@ -1462,71 +1633,39 @@ class DAG(dict[str, Task]):
         mode = BatchMode(batch_mode)
         intervals = generate_intervals(start_date, end_date, batch_interval)
 
-        runnable = self._collect_runnable_tasks(task_name, run_dependencies, skip_deps)
-        runnable.discard(task_name)
-        dep_names = self._topo_sort_runnable(runnable)
-        all_task_names = dep_names + [task_name]
-
-        runnable_set = set(all_task_names)
-        task_upstream: dict[str, list[str]] = {
-            name: [
-                dep.name for dep in self[name].dependencies if dep.name in runnable_set
-            ]
-            for name in all_task_names
+        targets, names = self.select_tasks(task_name, run_dependencies, skip_deps)
+        upstream = self._upstream_names(names)
+        chunked = set(targets) if mode == BatchMode.DEPS_FIRST else set(names)
+        task_steps: dict[str, list[Step]] = {
+            name: (
+                [(name, s, e) for s, e in intervals]
+                if name in chunked
+                else [(name, start_date, end_date)]
+            )
+            for name in names
         }
 
-        # Build step-level dependency graph.
-        # Each step is (task_name, chunk_start, chunk_end).
-        # Two constraint types:
-        #   1. Writer-serial: (task, chunk_i) → (task, chunk_{i+1})
-        #   2. Cross-task: determined by batch_mode
+        # Step-level dependency graph. Chunks of a task are always serial (one
+        # writer per symbol); cross-task edges depend on the batch mode.
         step_deps: dict[Step, set[Step]] = {}
-
-        if mode == BatchMode.TASK:
-            for name in all_task_names:
-                for i, (s, e) in enumerate(intervals):
-                    deps: set[Step] = set()
-                    if i > 0:
-                        deps.add((name, intervals[i - 1][0], intervals[i - 1][1]))
-                    else:
-                        for up in task_upstream[name]:
-                            for us, ue in intervals:
-                                deps.add((up, us, ue))
-                    step_deps[(name, s, e)] = deps
-
-        elif mode == BatchMode.STEPPED:
-            for name in all_task_names:
-                for i, (s, e) in enumerate(intervals):
-                    deps = set()
-                    if i > 0:
-                        deps.add((name, intervals[i - 1][0], intervals[i - 1][1]))
-                    for up in task_upstream[name]:
-                        deps.add((up, s, e))
-                    step_deps[(name, s, e)] = deps
-
-        elif mode == BatchMode.DEPS_FIRST:
-            target = all_task_names[-1]
-            for name in all_task_names[:-1]:
-                deps = set()
-                for up in task_upstream[name]:
-                    deps.add((up, start_date, end_date))
-                step_deps[(name, start_date, end_date)] = deps
-            for i, (s, e) in enumerate(intervals):
-                deps = set()
-                if i > 0:
-                    deps.add((target, intervals[i - 1][0], intervals[i - 1][1]))
-                else:
-                    for dep_name in all_task_names[:-1]:
-                        deps.add((dep_name, start_date, end_date))
-                step_deps[(target, s, e)] = deps
+        for name in names:
+            for i, step in enumerate(task_steps[name]):
+                deps: set[Step] = {task_steps[name][i - 1]} if i > 0 else set()
+                if mode == BatchMode.STEPPED:
+                    deps.update(task_steps[up][i] for up in upstream[name])
+                elif i == 0:
+                    for up in upstream[name]:
+                        deps.update(task_steps[up])
+                step_deps[step] = deps
 
         # Build the flat schedule so we can index steps for plan tracking
         schedule = generate_batch_schedule(
-            task_names=all_task_names,
+            task_names=names,
             intervals=intervals,
             batch_mode=mode,
             full_start=start_date,
             full_end=end_date,
+            target_names=targets,
         )
         step_index: dict[Step, int] = {
             (t, s, e): i for i, (t, s, e) in enumerate(schedule)
@@ -1535,24 +1674,16 @@ class DAG(dict[str, Task]):
         # Build or recover execution plan
         plan: ExecutionPlan | None = None
         if config_path is not None:
-            plan_key = ExecutionPlan.make_key(
-                config_path=config_path,
-                task_name=task_name,
-                start_date=str(start_date),
-                end_date=str(end_date),
-                batch_interval=str(batch_interval),
-                batch_mode=batch_mode,
-                with_deps=str(run_dependencies),
-            )
             plan_params = {
                 "config_path": config_path,
-                "task_name": task_name,
+                "task_name": ",".join(targets),
                 "start_date": str(start_date),
                 "end_date": str(end_date),
                 "batch_interval": str(batch_interval),
                 "batch_mode": batch_mode,
                 "with_deps": str(run_dependencies),
             }
+            plan_key = ExecutionPlan.make_key(**plan_params)
             if recover:
                 plan = ExecutionPlan.load(plan_key)
                 if plan is not None:
@@ -1580,120 +1711,26 @@ class DAG(dict[str, Task]):
             for step, idx in step_index.items()
             if plan is not None and plan.steps[idx].status == "SUCCESS"
         }
+        if skip:
+            completed |= _skippable_steps(step_deps, skip)
 
-        # Reverse dependency map and blocked-count for O(1) ready-check on completion.
-        # When step S completes we decrement blocked_count for each entry in
-        # reverse_deps[S]; a step becomes dispatchable when its count reaches 0.
-        reverse_deps: dict[Step, list[Step]] = {s: [] for s in step_deps}
-        blocked_count: dict[Step, int] = {}
-        for step, deps in step_deps.items():
-            active = deps - completed
-            blocked_count[step] = len(active)
-            for dep in active:
-                reverse_deps[dep].append(step)
+        dag_run = DAGRun(plan=plan, step_index=step_index, already_completed=completed)
 
-        dag_run = DAGRun(
-            plan=plan,
-            step_index=step_index,
-            already_completed=completed,
-        )
-
-        import queue as _queue
-
-        first_chunk_dispatched: set[str] = set()
-        completion_queue: _queue.Queue[tuple[Step, bool, BaseException | None]] = (
-            _queue.Queue()
-        )
-
-        # Each _await thread polls result.ready() (a single atomic Redis GET) rather
-        # than calling result.get(), which blocks holding a Redis connection and
-        # corrupts other threads' reads when many tasks are in flight concurrently.
-        # After ready() returns True the result is locally cached — no further
-        # Redis calls are needed to read failed()/result.
-        await_pool = ThreadPoolExecutor(thread_name_prefix="celery-await")
-
-        def _await(step: Step, async_result: Any) -> None:
-            while not async_result.ready():
-                time.sleep(0.05)
-            completion_queue.put(
-                (
-                    step,
-                    not async_result.failed(),
-                    async_result.result if async_result.failed() else None,
-                )
-            )
-
-        def _submit(step: Step) -> None:
-            step_task_name, chunk_start, chunk_end = step
+        def _step_kwargs(step: Step) -> dict[str, Any]:
+            _, chunk_start, chunk_end = step
             raw: dict[str, Any] = dict(kwargs)
             raw["start_date"] = chunk_start
             raw["end_date"] = chunk_end
-            if step_task_name in first_chunk_dispatched:
+            if chunk_start != start_date:
                 raw.pop("clean", None)
-            else:
-                first_chunk_dispatched.add(step_task_name)
-            step_kwargs = serialize_kwargs(raw)
-            task_spec = serialize_task(self[step_task_name])
-            result = celery_app.send_task(
-                "tradingo.run_task",
-                args=[task_spec, step_kwargs],
-                queue=QUEUE,
-            )
-            dag_run._on_submitted(step, result)
-            if plan is not None:
-                plan.mark_step_submitted(step_index[step], result.id)
-            await_pool.submit(_await, step, result)
-            logger.info(
-                "Submitted %s [%s -> %s] to Celery queue '%s'",
-                step_task_name,
-                chunk_start,
-                chunk_end,
-                QUEUE,
-            )
+            return serialize_kwargs(raw)
 
-        def _dispatch_loop() -> None:
-            pending: set[Step] = set()
-            try:
-                for step in step_deps:
-                    if blocked_count[step] == 0 and step not in completed:
-                        _submit(step)
-                        pending.add(step)
-
-                while pending:
-                    step, success, exc = completion_queue.get()
-                    pending.discard(step)
-                    if not success:
-                        err = exc if isinstance(exc, Exception) else Exception(str(exc))
-                        logger.error("Step %s [%s -> %s] failed: %s", *step, err)
-                        dag_run._on_failed(step, err)
-                        if plan is not None:
-                            plan.mark_step(step_index[step], "FAILED")
-                    else:
-                        dag_run._on_completed(step)
-                        completed.add(step)
-                        logger.info("Step %s [%s -> %s] completed", *step)
-                        if plan is not None:
-                            plan.mark_step(step_index[step], "SUCCESS")
-                        for downstream in reverse_deps[step]:
-                            blocked_count[downstream] -= 1
-                            if (
-                                blocked_count[downstream] == 0
-                                and downstream not in completed
-                            ):
-                                _submit(downstream)
-                                pending.add(downstream)
-            except Exception as exc:
-                dag_run._errors.append(exc)
-            finally:
-                await_pool.shutdown(wait=False)
-                dag_run._mark_done()
-
-        dispatch_thread = threading.Thread(
-            target=_dispatch_loop,
+        threading.Thread(
+            target=self._dispatch_celery,
+            args=(celery_app, dag_run, step_deps, _step_kwargs, completed),
             daemon=True,
-            name=f"dag-dispatch-{task_name}",
-        )
-        dispatch_thread.start()
+            name=f"dag-dispatch-{names[-1]}",
+        ).start()
         return dag_run
 
     def run(
@@ -1738,7 +1775,7 @@ class DAG(dict[str, Task]):
                     skip_deps=skip_deps,
                     recover=recover,
                     config_path=config_path,
-                    **kwargs,
+                    **cast(Any, kwargs),
                 )
                 if not background:
                     dag_run.wait()
@@ -1750,7 +1787,7 @@ class DAG(dict[str, Task]):
                 skip_deps=skip_deps,
                 force_rerun=force_rerun,
                 background=background,
-                **kwargs,
+                **cast(Any, kwargs),
             )
 
         if executor == "process":

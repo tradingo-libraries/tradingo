@@ -53,6 +53,7 @@ uv run tradingo-engine-ib
 - `Stage` — group of tasks executed sequentially in one process. Config syntax: `stage: [task.a, task.b, ...]`. Eliminates inter-task overhead (e.g. Celery round-trips) while still persisting intermediate ArcticDB writes.
 - `DAG(dict[str, Task])` — the full task graph. Constructed via `DAG.from_config(config)`. Supports `DAG.run()` (sequential), `DAG.run_parallel()` (thread/process/Celery), and `DAG.update_state()` (reconcile with ArcticDB).
 - `DAGRun` — live handle returned by `run_parallel(..., background=True)`. Exposes `.summary()`, `.steps()`, `.wait()`, `.stop()`.
+- `run_celery` / `run_batched_celery` — share one dispatch loop. They accept one task or several (shared dependencies run once) and `skip=lambda step: ...` to treat steps as already done (only when everything upstream is skipped too). The MCP server's `submit_dag` is built on them.
 - `BatchMode` — controls how time chunks are ordered vs. dependencies (`STEPPED`, `TASK`, `DEPS_FIRST`).
 
 **`symbols.py`** — ArcticDB I/O decorators applied automatically by `Task.function`:

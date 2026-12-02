@@ -70,16 +70,7 @@ try:
         arctic_uri = os.environ["TP_ARCTIC_URI"]
         arctic = Arctic(arctic_uri)
 
-        task = Task(
-            name=task_spec["name"],
-            function=task_spec["function"],
-            task_args=tuple(task_spec["task_args"]),
-            task_kwargs=_deserialize_kwargs(task_spec["task_kwargs"]),
-            symbols_out=task_spec["symbols_out"],
-            symbols_in=task_spec["symbols_in"],
-            load_args=dict(task_spec["load_args"]),
-            publish_args=dict(task_spec["publish_args"]),
-        )
+        task = deserialize_task(task_spec)
 
         kwargs = _deserialize_kwargs(global_kwargs)
         kwargs["arctic"] = arctic
@@ -138,7 +129,7 @@ def _deserialize_value(v: Any) -> Any:
 
 def serialize_task(task: Task) -> dict[str, Any]:
     """Serialise a Task to a JSON-safe dict for transport to a Celery worker."""
-    return {
+    spec: dict[str, Any] = {
         "name": task.name,
         "function": task._function,
         "task_args": list(task.task_args),
@@ -150,6 +141,31 @@ def serialize_task(task: Task) -> dict[str, Any]:
         "load_args": dict(task.load_args),
         "publish_args": dict(task.publish_args),
     }
+    # a Stage has no function of its own: it travels as its subtasks
+    if subtasks := getattr(task, "subtasks", None):
+        spec["stage"] = [serialize_task(t) for t in subtasks]
+    return spec
+
+
+def deserialize_task(spec: dict[str, Any]) -> Task:
+    """Reverse of ``serialize_task``: rebuild a Task or Stage on the worker."""
+    from tradingo.dag import Stage, Task
+
+    if "stage" in spec:
+        stage = Stage(spec["name"], [deserialize_task(s) for s in spec["stage"]])
+        stage.task_kwargs = _deserialize_kwargs(spec["task_kwargs"])
+        return stage
+
+    return Task(
+        name=spec["name"],
+        function=spec["function"],
+        task_args=tuple(spec["task_args"]),
+        task_kwargs=_deserialize_kwargs(spec["task_kwargs"]),
+        symbols_out=spec["symbols_out"],
+        symbols_in=spec["symbols_in"],
+        load_args=dict(spec["load_args"]),
+        publish_args=dict(spec["publish_args"]),
+    )
 
 
 def serialize_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -179,17 +195,7 @@ def run_task_in_process(
     from tradingo.dag import Task
 
     kwargs = _deserialize_kwargs(global_kwargs)
-
-    task = Task(
-        name=task_spec["name"],
-        function=task_spec["function"],
-        task_args=tuple(task_spec["task_args"]),
-        task_kwargs=_deserialize_kwargs(task_spec["task_kwargs"]),
-        symbols_out=task_spec["symbols_out"],
-        symbols_in=task_spec["symbols_in"],
-        load_args=dict(task_spec["load_args"]),
-        publish_args=dict(task_spec["publish_args"]),
-    )
+    task = deserialize_task(task_spec)
 
     task_kwargs = Task.prepare_kwargs(dict(task.task_kwargs), kwargs)
     logger.info("Process worker executing task: %s", task.name)

@@ -331,6 +331,8 @@ class TestSteps:
             "end_date",
             "status",
             "task_id",
+            "error",
+            "traceback",
         }
 
     def test_non_batched_timestamps_are_none(self) -> None:

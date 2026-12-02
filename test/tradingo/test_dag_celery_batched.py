@@ -66,21 +66,13 @@ class _FakeCeleryApp:
 
         def _run() -> None:
             from tradingo.dag import Task
-            from tradingo.worker import _deserialize_kwargs
+            from tradingo.worker import _deserialize_kwargs, deserialize_task
 
             kwargs = _deserialize_kwargs(global_kwargs)
-            kwargs.pop("arctic", None)
+            # the real worker injects its own connection
+            kwargs["arctic"] = None
 
-            task = Task(
-                name=task_spec["name"],
-                function=task_spec["function"],
-                task_args=tuple(task_spec["task_args"]),
-                task_kwargs=_deserialize_kwargs(task_spec["task_kwargs"]),
-                symbols_out=task_spec["symbols_out"],
-                symbols_in=task_spec["symbols_in"],
-                load_args=dict(task_spec["load_args"]),
-                publish_args=dict(task_spec["publish_args"]),
-            )
+            task = deserialize_task(task_spec)
             task_kwargs = Task.prepare_kwargs(dict(task.task_kwargs), kwargs)
             task.function(*task.task_args, **task_kwargs)
 
@@ -609,3 +601,220 @@ class TestDAGRunStop:
         loaded = ExecutionPlan.load("stop-plan")
         assert loaded is not None
         assert loaded.steps[0].status == "FAILED"
+
+
+# ---------------------------------------------------------------------------
+# Several targets, skipping, stop and stages
+# ---------------------------------------------------------------------------
+
+
+def _chain() -> DAG:
+    """a -> b, a -> c."""
+    return _make_dag(
+        {
+            "task.a": {"function": f"{HELPERS}.record_a_celery"},
+            "task.b": {
+                "function": f"{HELPERS}.record_b_celery",
+                "depends_on": ["task.a"],
+            },
+            "task.c": {
+                "function": f"{HELPERS}.record_b_celery",
+                "depends_on": ["task.a"],
+            },
+        }
+    )
+
+
+def _labels() -> list[str]:
+    return [label for label, *_ in helpers.celery_batch_log]
+
+
+class TestSeveralTargets:
+    def test_shared_dependency_runs_once(self) -> None:
+        dag_run = _chain().run_celery(["task.b", "task.c"], run_dependencies=True)
+
+        assert sorted(_labels()) == ["a", "b", "b"]
+        assert dag_run.summary()["completed"] == 3
+
+    def test_unknown_task_is_rejected(self) -> None:
+        with pytest.raises(ValueError, match="task.z"):
+            _chain().run_celery(["task.a", "task.z"], run_dependencies=False)
+
+    def test_deps_first_chunks_only_the_targets(self) -> None:
+        dag_run = _chain().run_batched_celery(
+            ["task.b", "task.c"],
+            run_dependencies=True,
+            batch_interval=_INTERVAL,
+            batch_mode="deps-first",
+            start_date=_START,
+            end_date=_END,
+        )
+        dag_run.wait()
+
+        assert _labels()[0] == "a"
+        assert _labels().count("a") == 1
+        assert _labels().count("b") == 6
+
+
+class TestSkip:
+    def test_skipped_steps_are_not_dispatched(self) -> None:
+        dag_run = _chain().run_celery(
+            ["task.b", "task.c"],
+            run_dependencies=True,
+            skip=lambda step: step[0] in ("task.a", "task.b"),
+        )
+
+        assert len(_labels()) == 1
+        assert dag_run.summary()["completed"] == 3
+
+    def test_step_below_a_running_step_is_not_skipped(self) -> None:
+        _chain().run_celery(
+            "task.b", run_dependencies=True, skip=lambda step: step[0] == "task.b"
+        )
+
+        assert _labels() == ["a", "b"]
+
+    def test_clean_is_not_moved_to_a_later_chunk(self) -> None:
+        """Skipping the first chunk must not let a later one delete its output."""
+        dag = _make_dag({"task.a": {"function": f"{HELPERS}.record_a_celery"}})
+        dag.run_batched_celery(
+            "task.a",
+            run_dependencies=False,
+            batch_interval=_INTERVAL,
+            skip=lambda step: step[1] == _START,
+            start_date=_START,
+            end_date=_END,
+            clean=True,
+        ).wait()
+
+        assert [clean for *_, clean in helpers.celery_batch_log] == [None, None]
+
+
+class _NeverReady:
+    def __init__(self, task_id: str) -> None:
+        self.id = task_id
+        self.state = "PENDING"
+
+    def ready(self) -> bool:
+        return self.state != "PENDING"
+
+    def failed(self) -> bool:
+        return False
+
+
+class _HeldCeleryApp:
+    """Accepts tasks but never runs them."""
+
+    def __init__(self) -> None:
+        self.sent: list[_NeverReady] = []
+        self.control = MagicMock()
+
+    def send_task(self, *_: Any, **__: Any) -> _NeverReady:
+        self.sent.append(_NeverReady(f"held-{len(self.sent)}"))
+        return self.sent[-1]
+
+
+class TestStopAndRevoke:
+    def test_stop_ends_the_run_without_dispatching_downstream(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        held = _HeldCeleryApp()
+        monkeypatch.setattr("tradingo.worker.app", held)
+
+        dag_run = _chain().run_celery("task.b", run_dependencies=True, background=True)
+        while not dag_run.summary()["submitted"]:
+            pass
+        assert dag_run.stop() == 1
+        assert dag_run._done_event.wait(5)
+
+        assert len(held.sent) == 1
+        assert dag_run.summary()["failed"] == 1
+        assert dag_run.summary()["not_started"] == 1
+
+    def test_revoked_task_is_a_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """Revoked elsewhere (e.g. flower): not failed() but not a success."""
+        held = _HeldCeleryApp()
+        monkeypatch.setattr("tradingo.worker.app", held)
+
+        dag_run = _chain().run_celery("task.b", run_dependencies=True, background=True)
+        while not held.sent:
+            pass
+        held.sent[0].state = "REVOKED"
+        assert dag_run._done_event.wait(5)
+
+        assert len(held.sent) == 1
+        assert dag_run.steps()[0]["error"] == "RuntimeError: revoked"
+
+    def test_failure_to_send_ends_the_run(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        broken = MagicMock()
+        broken.send_task.side_effect = ConnectionError("no broker")
+        monkeypatch.setattr("tradingo.worker.app", broken)
+
+        dag_run = _chain().run_celery("task.b", run_dependencies=True, background=True)
+        assert dag_run._done_event.wait(5)
+
+        assert dag_run.steps()[0]["error"] == "ConnectionError: no broker"
+
+
+class TestStageOverCelery:
+    def test_stage_runs_its_subtasks_on_the_worker(self) -> None:
+        dag = DAG.from_config(
+            {
+                "task.a": {
+                    "function": f"{HELPERS}.record_a_celery",
+                    "depends_on": [],
+                    "params": {},
+                },
+                "task.b": {
+                    "function": f"{HELPERS}.record_b_celery",
+                    "depends_on": ["task.a"],
+                    "params": {},
+                },
+                "my.stage": {"stage": ["task.a", "task.b"]},
+            }
+        )
+
+        dag.run_celery("my.stage", run_dependencies=False)
+
+        assert _labels() == ["a", "b"]
+
+    def test_stage_publishes_through_the_real_worker_task(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import json
+
+        from arcticdb import Arctic
+
+        from tradingo.worker import run_tradingo_task, serialize_kwargs, serialize_task
+
+        uri = f"lmdb://{tmp_path}"
+        monkeypatch.setenv("TP_ARCTIC_URI", uri)
+        task = {
+            "function": f"{HELPERS}.make_frame",
+            "depends_on": [],
+            "params": {},
+            "symbols_out": ["lib/one"],
+            "publish_args": {"symbol_prefix": "research.x."},
+        }
+        copy = {
+            "function": f"{HELPERS}.passthrough",
+            "depends_on": ["task.a"],
+            "params": {},
+            "symbols_in": {"frame": "lib/research.x.one"},
+            "symbols_out": ["lib/two"],
+            "publish_args": {"symbol_prefix": "research.x."},
+        }
+        dag = DAG.from_config(
+            {"task.a": task, "task.b": copy, "s": {"stage": ["task.a", "task.b"]}}
+        )
+        # exactly what travels over the broker
+        spec, kwargs = json.loads(
+            json.dumps([serialize_task(dag["s"]), serialize_kwargs({"dry_run": False})])
+        )
+
+        run_tradingo_task.run(spec, kwargs)
+
+        library = Arctic(uri).get_library("lib")
+        assert sorted(library.list_symbols()) == ["research.x.one", "research.x.two"]
