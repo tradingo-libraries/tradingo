@@ -787,6 +787,7 @@ class TestStageOverCelery:
 
         from arcticdb import Arctic
 
+        pytest.importorskip("celery")  # the task only exists with the worker group
         from tradingo.worker import run_tradingo_task, serialize_kwargs, serialize_task
 
         uri = f"lmdb://{tmp_path}"
