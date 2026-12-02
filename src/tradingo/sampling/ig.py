@@ -488,9 +488,14 @@ def open_positions_snapshot(
         return net, avg
 
     raw = raw[raw["epic"].isin(epics)].copy()
+    if raw.empty:
+        # Open positions exist, but none in this universe.
+        return net, avg
     raw["size"] = raw["size"].astype(float)
     raw["level"] = raw["level"].astype(float)
-    raw["signed"] = raw["direction"].map({"BUY": 1.0, "SELL": -1.0}) * raw["size"]
+    # Cast: pandas 3 keeps ``str`` dtype when mapping an empty string column.
+    sign = raw["direction"].map({"BUY": 1.0, "SELL": -1.0}).astype(float)
+    raw["signed"] = sign * raw["size"]
     net = net.add(raw.groupby("epic")["signed"].sum(), fill_value=0.0)
 
     for epic, group in raw.groupby("epic"):

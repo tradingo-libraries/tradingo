@@ -167,6 +167,29 @@ class TestSampleIgPositions:
         svc.session.close.assert_not_called()
         assert svc.return_dataframe is True
 
+    def test_open_positions_outside_universe(self, instruments: pd.DataFrame) -> None:
+        """Regression: only non-universe positions open (pandas 3 ``str`` dtype)."""
+        svc = MagicMock()
+        svc.fetch_open_positions.return_value = pd.DataFrame(
+            {
+                "epic": pd.Series(["OTHER"], dtype="str"),
+                "dealId": pd.Series(["c"], dtype="str"),
+                "direction": pd.Series(["SELL"], dtype="str"),
+                "size": [1.0],
+                "level": [5.0],
+            }
+        )
+        svc.fetch_account_activity.return_value = {"activities": []}
+        _, position, avg = sample_ig_positions(
+            instruments,
+            start_date=pd.Timestamp("2026-10-26T09:00:00Z"),
+            end_date=pd.Timestamp("2026-10-26T11:00:00Z"),
+            service=svc,
+        )
+        assert list(position.columns) == [NG, SPX]
+        assert (position == 0.0).all().all()
+        assert avg.isna().all().all()
+
     def test_bisects_full_pages(self, instruments: pd.DataFrame) -> None:
         svc = MagicMock()
         svc.fetch_open_positions.return_value = pd.DataFrame()
