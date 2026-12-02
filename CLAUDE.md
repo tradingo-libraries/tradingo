@@ -151,6 +151,8 @@ my.task.name:
     bars: "prices/universe?output_format=POLARS&columns=close"
   symbols_out:                          # ArcticDB outputs (one per return value)
     # pandas or polars; a polars frame's leading date/datetime column is the index
+    # (polars -> pandas via polars_to_pandas(mode="numpy_zero_copy"): null-free
+    # numeric/datetime columns share polars' buffers; ArcticDB can't update from Arrow)
     - "signals/universe"
   params:                               # Extra kwargs passed to function
     speed1: 16
