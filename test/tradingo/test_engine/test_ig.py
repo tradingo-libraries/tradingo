@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from tradingo.engine.ig import (
+    EpicTradeError,
     adjust_position_sizes,
     close_all_open_position,
     close_position,
@@ -676,6 +677,51 @@ class TestSafetyRails:
         skipped = result[result.dealStatus == "SKIPPED"]
         assert skipped.epic.tolist() == ["IX.D.FTSE.DAILY.IP"]
         assert skipped.reason.tolist() == ["MARKET_EDITS_ONLY"]
+
+    def test_rejected_epic_does_not_stop_the_others(
+        self, mock_ig_service: MagicMock, instruments: pd.DataFrame
+    ) -> None:
+        # 2026-12-03: IG 403'd every XLF order ("apiUser has no access to the relevant
+        # exchange"), and the epics after it in the loop were never traded.
+        mock_ig_service.fetch_open_positions.return_value = _no_positions()
+        mock_ig_service.fetch_markets_by_epics.return_value = [
+            _market("IX.D.FTSE.DAILY.IP", "TRADEABLE"),
+            _market("IX.D.DOW.DAILY.IP", "TRADEABLE"),
+        ]
+        rejected = RuntimeError("HTTP error: 403 no access to the relevant exchange")
+        mock_ig_service.create_open_position.side_effect = [
+            rejected,
+            make_ig_response(epic="IX.D.DOW.DAILY.IP"),
+        ]
+        target = pd.DataFrame(
+            {"IX.D.FTSE.DAILY.IP": [0.0, 3.0], "IX.D.DOW.DAILY.IP": [0.0, 1.0]},
+            index=pd.date_range("2024-01-01", periods=2, tz="UTC"),
+        )
+
+        with pytest.raises(EpicTradeError) as raised:
+            adjust_position_sizes(instruments, target, None, mock_ig_service)
+
+        traded = [
+            call[1]["epic"]
+            for call in mock_ig_service.create_open_position.call_args_list
+        ]
+        assert traded == ["IX.D.FTSE.DAILY.IP", "IX.D.DOW.DAILY.IP"]
+        assert raised.value.failures == {"IX.D.FTSE.DAILY.IP": rejected}
+        assert "IX.D.FTSE.DAILY.IP" in str(raised.value)
+        mock_ig_service.session.close.assert_called_once()
+
+    def test_no_failures_returns_trade_log(
+        self, mock_ig_service: MagicMock, instruments: pd.DataFrame
+    ) -> None:
+        mock_ig_service.fetch_open_positions.return_value = _no_positions()
+        mock_ig_service.fetch_markets_by_epics.return_value = []
+        target = pd.DataFrame(
+            {"IX.D.FTSE.DAILY.IP": [0.0, 3.0], "IX.D.DOW.DAILY.IP": [0.0, 1.0]},
+            index=pd.date_range("2024-01-01", periods=2, tz="UTC"),
+        )
+        result = adjust_position_sizes(instruments, target, None, mock_ig_service)
+        assert len(result) == 2
+        assert "FAILED" not in result.dealStatus.tolist()
 
     def test_shares_are_dealt_in_whole_units(self, mock_ig_service: MagicMock) -> None:
         mock_ig_service.fetch_open_positions.return_value = _no_positions()
