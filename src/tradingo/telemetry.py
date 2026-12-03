@@ -23,6 +23,9 @@ except ImportError:  # pragma: no cover - exercised by the no-otel CI job
 
 _PRIMITIVES = (str, bool, int, float)
 
+#: attribute by which a task wrapper points at the function it wraps (see tradingo.symbols)
+WRAPPED = "__tradingo_wrapped__"
+
 
 def _clean(attributes: dict[str, Any]) -> dict[str, Any]:
     """Drop ``None`` values and stringify anything OTel cannot carry as an attribute."""
