@@ -21,6 +21,7 @@ from tradingo.portfolio import (
     aggregate_portfolio,
     apply_dealing_rules,
     map_positions,
+    point_in_time,
     portfolio_construction,
     volatility_target,
 )
@@ -2019,3 +2020,21 @@ class TestMapPositions:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_point_in_time_is_the_latest_row() -> None:
+    index = pd.DatetimeIndex(["2026-01-01", "2026-01-02"], tz="UTC", name="DateTime")
+    daily = pd.DataFrame({"gearing": [0.1, 0.2]}, index=index)
+    bars = pd.DataFrame(
+        {"A": [1.0, 2.0]},
+        index=pd.DatetimeIndex(
+            ["2026-01-02 14:45", "2026-01-02 15:00"], tz="UTC", name="Other"
+        ),
+    )
+
+    pd.testing.assert_frame_equal(point_in_time(daily), daily.iloc[-1:])
+
+    at_run = point_in_time(daily, at=bars)
+    assert at_run.index.equals(bars.index[-1:])
+    assert at_run.index.name == "DateTime"
+    assert at_run["gearing"].tolist() == [0.2]
