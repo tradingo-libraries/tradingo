@@ -205,8 +205,23 @@ def position_from_trades(
     )
 
 
+def point_in_time(data: pd.DataFrame, at: pd.DataFrame | None = None) -> pd.DataFrame:
+    """The latest row of ``data``, to append to a record of what each run saw.
+
+    For frames whose history every run rewrites.
+
+    :param at: label the row like the latest row of this frame, from the same run,
+        e.g. so that a daily frame is recorded at the bar of each intraday run
+        instead of overwriting the day's row.
+    """
+    row = data.iloc[-1:]
+    if at is None:
+        return row
+    return row.set_axis(at.index[-1:].rename(data.index.name), axis=0)
+
+
 def point_in_time_position(positions: pd.DataFrame) -> pd.DataFrame:
-    return positions.iloc[-1:,]
+    return point_in_time(positions)
 
 
 def rename_columns(positions: pd.DataFrame, mapping: dict[str, str]) -> pd.DataFrame:
