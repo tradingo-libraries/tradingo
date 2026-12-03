@@ -22,7 +22,7 @@ from typing import Any, Iterable, cast
 
 import pandas as pd
 
-from . import symbols, telemetry
+from . import call_tracing, symbols, telemetry
 from .config import ConfigLoadError
 from .execution_plan import ExecutionPlan
 from .worker import serialize_task
@@ -105,6 +105,8 @@ class Task:
         function: Callable[..., Any] = getattr(
             importlib.import_module(module), function_name
         )
+        # traced here, not in run(): Airflow calls this function directly
+        function = call_tracing.traced_call(function, self._function)
 
         function = symbols.symbol_publisher(
             *self.symbols_out,

@@ -5,6 +5,8 @@ installed next to Airflow. The listener hooks run inside the task process, so th
 current for the whole of ``execute()``: every child span (tradingo tasks, ArcticDB reads/writes,
 Celery publishes, HTTP calls) hangs off it.
 
+The root span links to the task in the Airflow UI (``airflow.log_url``, also as ``http.url``).
+
 The root span carries ``airflow.task_id``; the process-wide sampler (``sitecustomize.py`` in
 tradingo-plat) keeps a root span only if it has that attribute, which is what limits tracing to
 Airflow task execution and drops scheduler/triggerer/broker polling.
@@ -128,6 +130,12 @@ def start_task_span(ti: Any) -> None:
             else None
         ),
     }
+    # The task's page in the Airflow UI (built from [api] base_url). Grafana shows the first
+    # http.url of a trace in its header: without one here that is the task process's call to
+    # the internal execution API.
+    log_url = getattr(ti, "log_url", None)
+    if log_url:
+        attributes["http.url"] = attributes["airflow.log_url"] = log_url
     span = trace.get_tracer("tradingo.airflow").start_span(
         f"airflow.task {ti.dag_id}.{ti.task_id}",
         context=otel_context.Context(),  # always a new root, never nested in a stray context

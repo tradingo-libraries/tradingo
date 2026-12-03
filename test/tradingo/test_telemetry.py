@@ -1,4 +1,5 @@
-from collections.abc import Iterator
+import sys
+from collections.abc import Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -15,8 +16,11 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import (  # noqa: E4
     InMemorySpanExporter,
 )
 
-from tradingo import airflow_plugin, telemetry  # noqa: E402
+from tradingo import airflow_plugin, call_tracing, telemetry  # noqa: E402
+from tradingo.dag import Task  # noqa: E402
 from tradingo.symbols import symbol_provider, symbol_publisher  # noqa: E402
+
+from . import _traced_functions as traced  # noqa: E402
 
 
 @pytest.fixture
@@ -207,3 +211,162 @@ def test_sampler_entry_point_is_registered() -> None:
 
     eps = entry_points(group="opentelemetry_traces_sampler", name="tradingo_task")
     assert [e.value for e in eps] == ["tradingo.sampler:task_root_sampler"]
+
+
+needs_monitoring = pytest.mark.skipif(
+    sys.version_info < (3, 12), reason="direct call spans need sys.monitoring"
+)
+
+
+def _frame() -> pd.DataFrame:
+    return pd.DataFrame(1, index=pd.date_range("2025-01-01", periods=5), columns=["A"])
+
+
+def _traced_task(function: str, **kwargs: Any) -> Task:
+    return Task(
+        name="my.task",
+        function=f"{traced.__name__}.{function}",
+        task_args=(),
+        task_kwargs={},
+        symbols_out=kwargs.pop("symbols_out", []),
+        symbols_in=kwargs.pop("symbols_in", {}),
+        load_args={},
+        publish_args={},
+    )
+
+
+def _in_task(function: Any, **kwargs: Any) -> Any:
+    ti = _ti()
+    airflow_plugin.start_task_span(ti)
+    try:
+        return function(**kwargs)
+    finally:
+        airflow_plugin.end_task_span(ti)
+
+
+def _children(finished: Any, parent: ReadableSpan) -> list[ReadableSpan]:
+    return [
+        s
+        for s in finished
+        if s.parent is not None and s.parent.span_id == parent.context.span_id
+    ]
+
+
+def _named(finished: Sequence[ReadableSpan], suffix: str) -> ReadableSpan:
+    (span,) = [s for s in finished if s.name.endswith(suffix)]
+    return span
+
+
+def test_airflow_root_span_links_to_the_ui(spans: InMemorySpanExporter) -> None:
+    url = "https://airflow.example/dags/d/runs/r/tasks/t?try_number=1"
+    _in_task(lambda: None)
+    airflow_plugin.start_task_span(_ti(log_url=url))
+    airflow_plugin.end_task_span(_ti(log_url=url))
+
+    without, linked = spans.get_finished_spans()
+    assert without.attributes is not None and linked.attributes is not None
+    assert "http.url" not in without.attributes
+    assert linked.attributes["http.url"] == url
+    assert linked.attributes["airflow.log_url"] == url
+
+
+def test_task_function_has_a_span_with_parameters(
+    spans: InMemorySpanExporter,
+) -> None:
+    arctic = Arctic("mem://call-tracing")
+    arctic.get_library("in", create_if_missing=True).write("prices", _frame())
+    task = _traced_task(
+        "scale", symbols_in={"prices": "in/prices"}, symbols_out=["out/scaled"]
+    )
+    # as the Airflow DAG factory does: the function, not Task.run()
+    _in_task(task.function, arctic=arctic, dry_run=False, factor=3, note="hi")
+
+    finished = spans.get_finished_spans()
+    root = _named(finished, "airflow.task d.t")
+    call = _named(finished, "_traced_functions.scale")
+    assert call.parent is not None and call.parent.span_id == root.context.span_id
+    assert call.attributes is not None
+    assert call.attributes["param.factor"] == 3
+    assert (
+        call.attributes["param.note"] == "'hi'" or call.attributes["param.note"] == "hi"
+    )
+    assert str(call.attributes["param.prices"]).startswith("DataFrame shape=(5, 1)")
+    assert sorted(s.name for s in _children(finished, root)) == [
+        "arcticdb.read",
+        "arcticdb.write",
+        call.name,
+    ]
+    out = arctic.get_library("out").read("scaled").data
+    assert (out["A"] == 6).all()
+
+
+@needs_monitoring
+def test_only_direct_calls_get_spans(spans: InMemorySpanExporter) -> None:
+    function = call_tracing.traced_call(traced.scale, "scale")
+    for _ in range(2):  # the second call must trace the same as the first
+        spans.clear()
+        _in_task(function, prices=_frame())
+        finished = spans.get_finished_spans()
+        children = _children(finished, _named(finished, "scale"))
+        assert [s.name.rsplit(".", 1)[1] for s in children] == ["_fail", "_helper"]
+        failed, helper = children
+        assert failed.status.status_code.name == "ERROR"
+        assert helper.attributes is not None and helper.attributes["param.factor"] == 2
+        assert len(finished) == 4  # no _inner, no pandas
+
+
+def test_failing_function_marks_its_span(spans: InMemorySpanExporter) -> None:
+    function = call_tracing.traced_call(traced.explode, "explode")
+    with pytest.raises(KeyError):
+        _in_task(function)
+    call = _named(spans.get_finished_spans(), "explode")
+    assert call.status.status_code.name == "ERROR"
+
+
+def test_published_generator_is_traced(spans: InMemorySpanExporter) -> None:
+    arctic = Arctic("mem://call-tracing-batches")
+    task = _traced_task("batches", symbols_out=["out/batches"])
+    _in_task(task.function, arctic=arctic, dry_run=False, count=3)
+
+    finished = spans.get_finished_spans()
+    root = _named(finished, "airflow.task d.t")
+    call = _named(finished, "_traced_functions.batches")
+    assert len(arctic.get_library("out").read("batches").data) == 3
+    writes = [s for s in finished if s.name == "arcticdb.write"]
+    assert len(writes) == 3
+    assert all(w.parent and w.parent.span_id == root.context.span_id for w in writes)
+    if sys.version_info >= (3, 12):
+        assert len(_children(finished, call)) == 3
+
+
+@needs_monitoring
+def test_direct_call_spans_are_capped(
+    spans: InMemorySpanExporter, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(call_tracing, "MAX_CHILD_SPANS", 5)
+    _in_task(call_tracing.traced_call(traced.many, "many"), count=8)
+    finished = spans.get_finished_spans()
+    call = _named(finished, "many")
+    assert len(_children(finished, call)) == 5
+    assert call.attributes is not None
+    assert call.attributes["tradingo.dropped_call_spans"] == 3
+
+
+def test_parameters_never_carry_secrets(spans: InMemorySpanExporter) -> None:
+    _in_task(
+        call_tracing.traced_call(traced.connect, "connect"),
+        arctic=Arctic("mem://secrets"),
+        api_key="hunter2",
+        uri="s3://host:bucket?access=AKIA&secret=hunter2",
+        options={"password": "hunter2", "url": "redis://user:hunter2@redis"},
+    )
+    call = _named(spans.get_finished_spans(), "connect")
+    assert call.attributes is not None
+    assert "hunter2" not in str(dict(call.attributes))
+    assert "AKIA" not in str(dict(call.attributes))
+    assert str(call.attributes["param.arctic"]).startswith("<")
+
+
+def test_nothing_is_traced_outside_a_task(spans: InMemorySpanExporter) -> None:
+    call_tracing.traced_call(traced.many, "many")(count=0)
+    assert not spans.get_finished_spans()

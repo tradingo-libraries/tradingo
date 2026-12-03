@@ -375,7 +375,7 @@ def _parse_output_format(value: str) -> adb.OutputFormat:
         ) from None
 
 
-_WRAPPED = "__tradingo_wrapped__"
+_WRAPPED = telemetry.WRAPPED
 """Set on the decorators' wrappers to the function they wrap.
 
 Not ``__wrapped__``: ``inspect.signature`` follows that, and the wrappers'
