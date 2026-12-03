@@ -315,6 +315,19 @@ def _skipped(epic: str, reason: str, current: float, target: float) -> dict[str,
     }
 
 
+class EpicTradeError(RuntimeError):
+    """Some epics could not be traded; the others were.
+
+    Raised once every epic has been tried, so one rejected order (e.g. an epic on an
+    exchange the API user can't access) doesn't leave the rest of the book untraded.
+    """
+
+    def __init__(self, failures: dict[str, Exception]) -> None:
+        self.failures = failures
+        detail = "; ".join(f"{epic}: {exc}" for epic, exc in failures.items())
+        super().__init__(f"Trading failed for {len(failures)} epic(s): {detail}")
+
+
 # Fixed schema of the trade log: every field an IG deal confirm or a skipped
 # action can carry. A field an action doesn't have is null (None / NaN), never
 # a different type, so every frame has the same columns and dtypes whichever
@@ -382,6 +395,144 @@ def _actions_frame(actions: list[dict[str, Any]]) -> pd.DataFrame:
     return frame
 
 
+def _trade_epic(
+    epic: str,
+    *,
+    instruments: pd.DataFrame,
+    target_positions: pd.DataFrame,
+    stop_levels: pd.DataFrame | None,
+    current_sizes: pd.Series[float],
+    current_positions: pd.DataFrame,
+    market_status: dict[str, str],
+    service: IGService,
+) -> list[dict[str, Any]]:
+    """Trade one epic towards its latest target; return the actions taken."""
+    actions: list[dict[str, Any]] = []
+    raw_target = target_positions[epic].iloc[-1]
+    if pd.isna(raw_target):
+        logger.warning("Target for %s is NaN, leaving position unchanged.", epic)
+        return actions
+
+    instrument = pd.Series(instruments.loc[epic]) if epic in instruments.index else None
+    decimals = size_decimals(instrument)
+    latest_target = _round_size(raw_target, decimals)
+    latest_stop = (
+        _get_latest_or_none(stop_levels[epic])
+        if stop_levels is not None and epic in stop_levels.columns
+        else None
+    )
+    current_position = float(current_sizes.loc[epic])
+
+    if abs(current_position - latest_target) < 10**-decimals / 2:
+        logger.info("%s matches target, nothing to do for %s.", current_position, epic)
+        needs_trade = False
+    else:
+        needs_trade = True
+
+    status = market_status.get(epic)
+    if status is not None and status != TRADEABLE:
+        if needs_trade:
+            logger.info(
+                "Market %s for %s; skipping %s -> %s",
+                status,
+                epic,
+                current_position,
+                latest_target,
+            )
+            actions.append(
+                _skipped(epic, f"MARKET_{status}", current_position, latest_target)
+            )
+        return actions
+
+    closed_all = False
+    closed_deals: set[Hashable] = set()
+
+    # changing sides (or going flat), close existing
+    if current_position and np.sign(current_position) != np.sign(latest_target):
+        logger.info("Closing open position of %s for %s", current_position, epic)
+        actions.extend(
+            close_all_open_position(_epic_positions(current_positions, epic), service)
+        )
+        current_position = 0.0
+        closed_all = True
+
+    if abs(current_position) < abs(latest_target):
+        target = _round_size(abs(latest_target) - abs(current_position), decimals)
+        side = "BUY" if latest_target > 0 else "SELL"
+
+        logger.info(
+            "Increasing target position from %s to %s - %s %s for %s stop @ %s",
+            current_position,
+            latest_target,
+            side,
+            target,
+            epic,
+            latest_stop,
+        )
+        if instrument is None:
+            raise KeyError(f"No instrument metadata for {epic}")
+
+        result = service.create_open_position(
+            direction=side,
+            currency_code=get_currency(instrument),
+            order_type="MARKET",
+            expiry=instrument["instrument.expiry"],
+            size=float(target),
+            epic=epic,
+            force_open=bool(latest_stop),
+            guaranteed_stop=False,
+            level=None,
+            limit_distance=None,
+            limit_level=None,
+            quote_id=None,
+            stop_distance=None,
+            trailing_stop=False,
+            trailing_stop_increment=None,
+            stop_level=round(latest_stop, 2) if latest_stop else None,
+        )
+
+        if result["dealStatus"] == "REJECTED":
+            logger.warning(result)
+        else:
+            logger.info(result)
+        actions.append(dict(result))
+
+    elif abs(current_position) > abs(latest_target):
+        reduce_by = _round_size(abs(current_position - latest_target), decimals)
+
+        logger.info(
+            "Reducing open positions by %s from %s to %s for %s",
+            reduce_by,
+            current_position,
+            latest_target,
+            epic,
+        )
+        actions.extend(
+            reduce_open_positions(
+                service,
+                epic=epic,
+                quantity=reduce_by,
+                current_position=current_positions,
+                closed_deals=closed_deals,
+                decimals=decimals,
+            )
+        )
+
+    # Move stops on deals that were already open and are still open.
+    if latest_stop is not None and latest_target and not closed_all:
+        actions.extend(
+            update_open_positions(
+                service,
+                epic,
+                latest_stop,
+                current_positions,
+                skip_deals=closed_deals,
+            )
+        )
+
+    return actions
+
+
 def adjust_position_sizes(
     instruments: pd.DataFrame,
     target_positions: pd.DataFrame,
@@ -425,134 +576,30 @@ def adjust_position_sizes(
     epics = [str(e) for e in target_positions.columns]
     market_status = get_market_status(service, epics) if check_market_status else {}
 
-    for epic in epics:
-        raw_target = target_positions[epic].iloc[-1]
-        if pd.isna(raw_target):
-            logger.warning("Target for %s is NaN, leaving position unchanged.", epic)
-            continue
-
-        instrument = (
-            pd.Series(instruments.loc[epic]) if epic in instruments.index else None
-        )
-        decimals = size_decimals(instrument)
-        latest_target = _round_size(raw_target, decimals)
-        latest_stop = (
-            _get_latest_or_none(stop_levels[epic])
-            if stop_levels is not None and epic in stop_levels.columns
-            else None
-        )
-        current_position = float(current_sizes.loc[epic])
-
-        if abs(current_position - latest_target) < 10**-decimals / 2:
-            logger.info(
-                "%s matches target, nothing to do for %s.", current_position, epic
-            )
-            needs_trade = False
-        else:
-            needs_trade = True
-
-        status = market_status.get(epic)
-        if status is not None and status != TRADEABLE:
-            if needs_trade:
-                logger.info(
-                    "Market %s for %s; skipping %s -> %s",
-                    status,
-                    epic,
-                    current_position,
-                    latest_target,
+    failed: dict[str, Exception] = {}
+    try:
+        for epic in epics:
+            try:
+                actions.extend(
+                    _trade_epic(
+                        epic,
+                        instruments=instruments,
+                        target_positions=target_positions,
+                        stop_levels=stop_levels,
+                        current_sizes=current_sizes,
+                        current_positions=current_positions,
+                        market_status=market_status,
+                        service=service,
+                    )
                 )
-                actions.append(
-                    _skipped(epic, f"MARKET_{status}", current_position, latest_target)
-                )
-            continue
+            except Exception as exc:  # noqa: BLE001 - one epic must not stop the rest
+                # e.g. IG 403 "apiUser has no access to the relevant exchange": trade
+                # the other epics, then fail below so the task still fails.
+                logger.exception("Trading %s failed; continuing with the rest.", epic)
+                failed[epic] = exc
+    finally:
+        service.session.close()
 
-        closed_all = False
-        closed_deals: set[Hashable] = set()
-
-        # changing sides (or going flat), close existing
-        if current_position and np.sign(current_position) != np.sign(latest_target):
-            logger.info("Closing open position of %s for %s", current_position, epic)
-            actions.extend(
-                close_all_open_position(
-                    _epic_positions(current_positions, epic), service
-                )
-            )
-            current_position = 0.0
-            closed_all = True
-
-        if abs(current_position) < abs(latest_target):
-            target = _round_size(abs(latest_target) - abs(current_position), decimals)
-            side = "BUY" if latest_target > 0 else "SELL"
-
-            logger.info(
-                "Increasing target position from %s to %s - %s %s for %s stop @ %s",
-                current_position,
-                latest_target,
-                side,
-                target,
-                epic,
-                latest_stop,
-            )
-            if instrument is None:
-                raise KeyError(f"No instrument metadata for {epic}")
-
-            result = service.create_open_position(
-                direction=side,
-                currency_code=get_currency(instrument),
-                order_type="MARKET",
-                expiry=instrument["instrument.expiry"],
-                size=float(target),
-                epic=epic,
-                force_open=bool(latest_stop),
-                guaranteed_stop=False,
-                level=None,
-                limit_distance=None,
-                limit_level=None,
-                quote_id=None,
-                stop_distance=None,
-                trailing_stop=False,
-                trailing_stop_increment=None,
-                stop_level=round(latest_stop, 2) if latest_stop else None,
-            )
-
-            if result["dealStatus"] == "REJECTED":
-                logger.warning(result)
-            else:
-                logger.info(result)
-            actions.append(dict(result))
-
-        elif abs(current_position) > abs(latest_target):
-            reduce_by = _round_size(abs(current_position - latest_target), decimals)
-
-            logger.info(
-                "Reducing open positions by %s from %s to %s for %s",
-                reduce_by,
-                current_position,
-                latest_target,
-                epic,
-            )
-            actions.extend(
-                reduce_open_positions(
-                    service,
-                    epic=epic,
-                    quantity=reduce_by,
-                    current_position=current_positions,
-                    closed_deals=closed_deals,
-                    decimals=decimals,
-                )
-            )
-
-        # Move stops on deals that were already open and are still open.
-        if latest_stop is not None and latest_target and not closed_all:
-            actions.extend(
-                update_open_positions(
-                    service,
-                    epic,
-                    latest_stop,
-                    current_positions,
-                    skip_deals=closed_deals,
-                )
-            )
-
-    service.session.close()
+    if failed:
+        raise EpicTradeError(failed)
     return _actions_frame(actions)
