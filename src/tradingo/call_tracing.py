@@ -52,6 +52,10 @@ _SECRET_IN_TEXT = re.compile(
     re.IGNORECASE,
 )
 _REDACTED = "***"
+# returned by a sys.monitoring callback to stop events from that code location
+_DISABLE: Any = None
+if sys.version_info >= (3, 12):
+    _DISABLE = sys.monitoring.DISABLE
 _GENERATOR_FLAGS = (
     inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 )
@@ -182,7 +186,7 @@ class _DirectCalls:
             frame = sys._getframe(1)
             if not self._wanted(frame):
                 # never ours: stop being told about this code, so libraries run untraced
-                return sys.monitoring.DISABLE
+                return _DISABLE
             parent = frame.f_back
             if (
                 parent is None
@@ -225,7 +229,7 @@ class _DirectCalls:
         try:
             frame = sys._getframe(1)
             if not self._wanted(frame):
-                return sys.monitoring.DISABLE
+                return _DISABLE
             self._end(frame, None)
         except Exception:
             logger.debug("could not close a call span", exc_info=True)
@@ -248,7 +252,11 @@ def _child_spans(func: Callable[..., Any], span: Any) -> Iterator[None]:
     """Trace the direct calls of ``func`` while the block runs (Python 3.12+)."""
     target = inspect.unwrap(func)
     root = getattr(target, "__code__", None)
-    if sys.version_info < (3, 12) or root is None:
+    # two checks: mypy only narrows on a lone version test
+    if sys.version_info < (3, 12):
+        yield
+        return
+    if root is None:
         yield
         return
     monitoring = sys.monitoring
