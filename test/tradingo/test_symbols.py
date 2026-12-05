@@ -1506,3 +1506,100 @@ def test_symbol_publisher_polars_dry_run(arctic: Arctic) -> None:
     result = task(arctic=arctic, dry_run=True)
     assert result is not None
     assert result[("out/a", "A")].to_dict() == dict(zip(times, [1.0, 2.0]))
+
+
+def test_symbol_publisher_publish_start_keeps_earlier_stored_rows(
+    arctic: Arctic,
+) -> None:
+    """A warm-up read from start_date, published from publish_start only."""
+    index = pd.date_range("2025-01-01", periods=10, freq="D", tz="UTC", unit="ns")
+    stored = pd.DataFrame({"A": np.arange(10.0)}, index=index)
+    arctic.get_library("my-lib", create_if_missing=True).write("out", stored)
+
+    @symbol_publisher("my-lib/out")
+    def warmed_up(close: pd.DataFrame) -> pd.DataFrame:
+        # The first rows of the window (the warm-up) are wrong.
+        return close * 0 + 100.0
+
+    # Stacked as Task.function does: the provider passes publish_start through.
+    provided = cast(Any, symbol_provider(close="my-lib/out")(warmed_up))
+    provided(
+        arctic=arctic,
+        dry_run=False,
+        start_date=index[3],
+        publish_start="2025-01-08T00:00:00+00:00",
+    )
+
+    result = arctic["my-lib"].read("out").data
+    expected = stored.copy()
+    expected.loc[index[7] :, "A"] = 100.0
+    pd.testing.assert_frame_equal(result, expected, check_freq=False)
+
+
+def test_symbol_publisher_publish_start_naive_index(arctic: Arctic) -> None:
+    index = pd.date_range("2025-01-01", periods=4, freq="D", unit="ns")
+
+    @symbol_publisher("my-lib/naive")
+    def daily() -> pd.DataFrame:
+        return pd.DataFrame({"A": np.arange(4.0)}, index=index)
+
+    cast(Any, daily)(
+        arctic=arctic, dry_run=False, publish_start="2025-01-03T00:00:00+00:00"
+    )
+
+    result = arctic["my-lib"].read("naive").data
+    assert list(result.index) == list(index[2:])
+
+
+def test_symbol_publisher_publish_start_after_all_rows_writes_nothing(
+    arctic: Arctic,
+) -> None:
+    @symbol_publisher("my-lib/none")
+    def old() -> pd.DataFrame:
+        return pd.DataFrame(
+            {"A": [1.0]}, index=pd.DatetimeIndex(["2025-01-01"], tz="UTC")
+        )
+
+    cast(Any, old)(arctic=arctic, dry_run=False, publish_start="2026-01-01")
+
+    assert not arctic.get_library("my-lib", create_if_missing=True).has_symbol("none")
+
+
+def test_symbol_publisher_relative_start_and_publish_start(arctic: Arctic) -> None:
+    """Offsets before end_date: read 4 days for warm-up, publish the last 2."""
+    index = pd.date_range("2025-01-01", periods=10, freq="D", tz="UTC", unit="ns")
+    arctic.get_library("my-lib", create_if_missing=True).write(
+        "rel-in", pd.DataFrame({"A": np.arange(10.0)}, index=index)
+    )
+    seen: list[pd.DataFrame] = []
+
+    @symbol_publisher("my-lib/rel-out")
+    def cumulative(close: pd.DataFrame) -> pd.DataFrame:
+        seen.append(close)
+        return close.cumsum()
+
+    provided = cast(Any, symbol_provider(close="my-lib/rel-in")(cumulative))
+    provided(
+        arctic=arctic,
+        dry_run=False,
+        start_date="-4D",
+        end_date="2025-01-10T00:00:00+00:00",
+        publish_start="-2D",
+    )
+
+    assert list(seen[0].index) == list(index[5:])
+    result = arctic["my-lib"].read("rel-out").data
+    assert list(result.index) == list(index[7:])
+    assert result["A"].tolist() == [5.0 + 6 + 7, 5.0 + 6 + 7 + 8, 5.0 + 6 + 7 + 8 + 9]
+
+
+def test_resolve_date() -> None:
+    from tradingo.symbols import resolve_date
+
+    end = "2025-01-10T00:00:00+00:00"
+    assert resolve_date("-800D", end) == pd.Timestamp("2022-11-02", tz="UTC")
+    assert resolve_date("-7 days", end) == pd.Timestamp("2025-01-03", tz="UTC")
+    assert resolve_date("2025-01-01", end) == "2025-01-01"
+    assert resolve_date(None, end) is None
+    with pytest.raises(ValueError, match="relative to end_date"):
+        resolve_date("-1D", None)

@@ -157,6 +157,12 @@ my.task.name:
     - "signals/universe"
   params:                               # Extra kwargs passed to function
     speed1: 16
+    # start_date / end_date bound every read. start_date and publish_start also take an
+    # offset before end_date ("-800D"). publish_start drops the published rows before it,
+    # so a task can warm up on history it doesn't rewrite.
+    start_date: "-800D"
+    publish_start: "-7D"
+    end_date: "{{ data_interval_end }}"
   publish_args:                         # symbol_publisher options, e.g.
     dynamic_schema: true                # create output libraries with dynamic schema
 

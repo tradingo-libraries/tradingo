@@ -18,6 +18,7 @@ from typing import (
     ParamSpec,
     Protocol,
     TypeVar,
+    cast,
     overload,
 )
 from urllib.parse import parse_qsl, urlparse
@@ -647,8 +648,8 @@ class SymbolProvided(Protocol[P, ROptCov]):
         self,
         arctic: adb.Arctic,
         raise_if_missing: bool = True,
-        start_date: pd.Timestamp | None = None,
-        end_date: pd.Timestamp | None = None,
+        start_date: pd.Timestamp | str | None = None,
+        end_date: pd.Timestamp | str | None = None,
         *args: P.args,
         **kwargs: P.kwargs,
     ) -> ROptCov: ...
@@ -670,11 +671,17 @@ def symbol_provider(
         def wrapper(
             arctic: adb.Arctic,
             raise_if_missing: bool = True,
-            start_date: pd.Timestamp | None = None,
-            end_date: pd.Timestamp | None = None,
+            start_date: pd.Timestamp | str | None = None,
+            end_date: pd.Timestamp | str | None = None,
             *args: P.args,
             **kwargs: P.kwargs,
         ) -> ROpt:
+            start_date = resolve_date(start_date, end_date)
+            # The publisher inside doesn't get end_date, so resolve its offset here.
+            if "publish_start" in kwargs:
+                kwargs["publish_start"] = resolve_date(
+                    cast(pd.Timestamp | str | None, kwargs["publish_start"]), end_date
+                )
             orig_symbol_data: dict[str, Any] = {}
             requested_symbols = symbols.copy()
 
@@ -854,6 +861,33 @@ def symbol_provider(
     return decorator
 
 
+def resolve_date(
+    value: pd.Timestamp | str | None, end_date: pd.Timestamp | str | None
+) -> pd.Timestamp | str | None:
+    """``value``, or for an offset such as ``"-800D"``, ``end_date`` plus it.
+
+    Lets a config give ``start_date`` or ``publish_start`` relative to the
+    run's ``end_date`` without date arithmetic in the template.
+    """
+    if not (isinstance(value, str) and value.strip().startswith("-")):
+        return value
+    if end_date is None:
+        raise ValueError(f"{value!r} is relative to end_date, which isn't given")
+    return pd.Timestamp(end_date) + pd.Timedelta(value.strip())
+
+
+def _rows_from(data: pd.DataFrame, start: pd.Timestamp | str | None) -> pd.DataFrame:
+    """The rows of a datetime-indexed ``data`` at or after ``start`` (all rows if None)."""
+    if start is None or not isinstance(data.index, pd.DatetimeIndex):
+        return data
+    cutoff = pd.Timestamp(start)
+    if data.index.tz is None and cutoff.tz is not None:
+        cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+    elif data.index.tz is not None and cutoff.tz is None:
+        cutoff = cutoff.tz_localize("UTC")
+    return data.loc[data.index >= cutoff]
+
+
 def _envoke_symbology_function(
     function: Callable[..., ROpt],
     arctic: adb.Arctic | None,
@@ -927,6 +961,13 @@ def symbol_publisher(
     to the stored columns, and new columns are added to the stored history, so
     no column is ever dropped and a read returns every column ever written.
 
+    ``publish_start`` (a call argument, like ``start_date``) drops the rows of
+    datetime-indexed frames before it, so only those rows are written. Both
+    take an offset before ``end_date`` too, e.g. ``"-7D"`` (:func:`resolve_date`). With
+    ``start_date`` earlier than it, the function can warm up on data it doesn't
+    publish: the update range starts at the first kept row, so the stored rows
+    before ``publish_start`` keep the values of the runs that published them.
+
     ``dynamic_schema`` creates missing libraries with ArcticDB dynamic schema
     (it overrides ``library_options.dynamic_schema``). ArcticDB fixes the option
     when a library is created, so an existing static library is left as it is
@@ -951,12 +992,21 @@ def symbol_publisher(
         ) -> pd.DataFrame | None:
             if args:
                 raise ValueError("Keyword only arguments.")
+            end_date = cast(pd.Timestamp | str | None, kwargs.pop("end_date", None))
+            start_date = resolve_date(
+                cast(pd.Timestamp | str | None, kwargs.pop("start_date", None)),
+                end_date,
+            )
+            publish_start = resolve_date(
+                cast(pd.Timestamp | str | None, kwargs.pop("publish_start", None)),
+                end_date,
+            )
             out: tuple[pd.DataFrame, ...] | pd.DataFrame | None = (
                 _envoke_symbology_function(
                     func,
                     arctic,
-                    start_date=kwargs.pop("start_date", None),
-                    end_date=kwargs.pop("end_date", None),
+                    start_date=start_date,
+                    end_date=end_date,
                     clean=clean,
                     dry_run=dry_run,
                     snapshot=snapshot,
@@ -1013,7 +1063,9 @@ def symbol_publisher(
                 else:
                     formatted_symbols = symbols
 
-                batch = tuple(_published_frame(data) for data in batch)
+                batch = tuple(
+                    _rows_from(_published_frame(data), publish_start) for data in batch
+                )
 
                 if dry_run:
                     for data, symbol in zip(batch, formatted_symbols, strict=True):
