@@ -73,6 +73,12 @@ def test_price_scale() -> None:
     assert ds3.price_scale("E_SandP-500") == 3
     assert ds3.price_scale("USD/CZK") == 4
     assert ds3.price_scale("VOL.IDX/USD") == 2
+    assert ds3.price_scale("SPY.US/USD") == 3
+    assert ds3.price_scale("BTC/USD") == 1
+
+
+def test_us_listed_export_symbol() -> None:
+    assert ds3.export_symbol("SPY.US/USD") == "SPYUSUSD"
 
 
 def test_day_key_month_is_zero_based() -> None:
