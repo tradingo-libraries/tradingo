@@ -17,6 +17,7 @@ import pytest
 MODULES = [
     "tradingo.sampling",
     "tradingo.sampling.dukascopy",
+    "tradingo.sampling.dukascopy_s3",
     "tradingo.sampling.yf",
     "tradingo.sampling.ig",
     "tradingo.sampling.instruments",

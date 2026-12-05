@@ -35,6 +35,8 @@ dependencies = [
   "tabula-py>=2.10.0",
   # 7.x dropped the INTERVAL_* constants sampling/dukascopy.py imports.
   "dukascopy-python>=4,<5",
+  # sampling/dukascopy_s3.py: the Dukascopy S3 export (requester pays).
+  "boto3",
 ]
 
 [dependency-groups]

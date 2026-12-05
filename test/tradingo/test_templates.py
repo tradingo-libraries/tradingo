@@ -64,6 +64,21 @@ TEMPLATE_CASES = [
         id="dukascopy",
     ),
     pytest.param(
+        "instruments/dukascopy.yaml",
+        {
+            **_DATES,
+            "universe_name": "test-universe",
+            "epics": ["EUR/USD", "E_SandP-500"],
+            "raw_prices_lib": "prices_dukascopy_1min",
+            "interval": "1min",
+            "samplingFunction": "tradingo.sampling.dukascopy_s3.sample_instrument",
+            "universeFunction": "tradingo.sampling.dukascopy_s3.create_universe",
+            "permit_missing": True,
+            "TP_INCLUDE_INSTRUMENTS": True,
+        },
+        id="dukascopy-s3",
+    ),
+    pytest.param(
         "instruments/forexsb.yaml",
         {
             **_DATES,
@@ -180,3 +195,24 @@ def test_databento_quote_schema_publishes_bid_ask() -> None:
         "prices/test-universe.bid.size",
         "prices/test-universe.ask.size",
     ]
+
+
+@pytest.mark.parametrize(
+    "extra, function",
+    [
+        ({}, "tradingo.sampling.ig.create_universe"),
+        (
+            {"universeFunction": "tradingo.sampling.dukascopy_s3.create_universe"},
+            "tradingo.sampling.dukascopy_s3.create_universe",
+        ),
+    ],
+)
+def test_dukascopy_universe_function(extra: dict[str, str], function: str) -> None:
+    """``universeFunction`` picks the panel builder; IG's is the default."""
+    case = next(c for c in TEMPLATE_CASES if c.id == "dukascopy")
+    template_name, variables = case.values
+    result = config.read_config_template(
+        TEMPLATES_DIR / str(template_name), {**dict(variables), **extra}  # type: ignore[call-overload]
+    )
+    tasks = collect_task_configs(result)
+    assert tasks["sample.test-universe"]["function"] == function

@@ -185,6 +185,23 @@ def batch(iterable: list[T], n: int = 1) -> Generator[list[T], None, None]:
         yield iterable[ndx : min(ndx + n, length)]
 
 
+UniversePanels = tuple[
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+]
+"""bid, ask and mid panels, each open, high, low, close."""
+
+
 @symbols.lib_provider(pricelib="{raw_price_lib}")  # pyright: ignore
 def create_universe(
     pricelib: Library,
@@ -192,20 +209,7 @@ def create_universe(
     end_date: pd.Timestamp,
     start_date: pd.Timestamp,
     permit_missing: bool = False,
-) -> tuple[
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-]:
+) -> UniversePanels:
     """Create wide format price data tables for instruments.
 
     Params:
@@ -214,6 +218,19 @@ def create_universe(
         end_date: the end date.
         start_date: the start date.
     """
+    return build_universe(
+        pricelib, instruments, start_date, end_date, permit_missing=permit_missing
+    )
+
+
+def build_universe(
+    pricelib: Library,
+    instruments: pd.DataFrame,
+    start_date: pd.Timestamp,
+    end_date: pd.Timestamp,
+    permit_missing: bool = False,
+) -> UniversePanels:
+    """``create_universe`` without the library provider: reads ``[start_date, end_date]``."""
     start_date = pd.Timestamp(start_date)
     end_date = pd.Timestamp(end_date)
 
