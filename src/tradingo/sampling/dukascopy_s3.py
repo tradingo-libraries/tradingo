@@ -100,7 +100,13 @@ _SCALES = {
         ["EUR/CZK", "USD/CZK", "USD/THB", "GAS.CMD/USD", "COPPER.CMD/USD"], 4
     ),
     **dict.fromkeys(["VOL.IDX/USD", "SOA.IDX/ZAR"], 2),
+    # crypto (calibrated against yfinance closes, 2026-12-03)
+    **dict.fromkeys(["BTC/USD", "ETH/USD"], 1),
 }  # fmt: skip
+#: US-listed ETF and share CFDs (``SPY.US/USD``): 3 decimals, calibrated against
+#: yfinance closes for 29 ETFs (2026-12-03). Not split-adjusted: SMH.US/USD
+#: quotes ~1.8x yfinance's SMH, don't use it.
+_US_LISTED_SCALE = 3
 
 _CANDLE = np.dtype(
     [
@@ -125,7 +131,11 @@ def export_symbol(epic: str) -> str:
 
 def price_scale(epic: str) -> int:
     """Decimal places of the export's integer prices for ``epic``."""
-    return _SCALES.get(epic, _DEFAULT_SCALE)
+    if epic in _SCALES:
+        return _SCALES[epic]
+    if epic.endswith(".US/USD"):
+        return _US_LISTED_SCALE
+    return _DEFAULT_SCALE
 
 
 @functools.cache
