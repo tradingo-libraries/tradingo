@@ -2,6 +2,9 @@
 # 5. data_interval_start: start date for sampling
 # 6. data_interval_end: end date for sampling
 # 7. raw_prices_lib: ArcticDB library for raw prices
+# 8. universeFunction (optional): builds the panel from the raw prices; default
+#    tradingo.sampling.ig.create_universe. With the S3 export sampler use
+#    tradingo.sampling.dukascopy_s3.create_universe (same whole UTC days).
 "download.{{ universe_name }}":
   depends_on: []
   function: tradingo.sampling.dukascopy.get_instruments
@@ -30,7 +33,7 @@
 #{% endfor %}
 
 "sample.{{ universe_name }}":
-  function: tradingo.sampling.ig.create_universe
+  function: "{{ universeFunction | default('tradingo.sampling.ig.create_universe') }}"
   params:
     pricelib: "{{ raw_prices_lib }}"
     start_date: "{{ data_interval_start }}"
