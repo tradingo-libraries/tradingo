@@ -13,24 +13,28 @@ symbol, created the first time it is seen::
       publish_args:
         template: "economic_releases/{0}"
 
-One row per release, indexed by the release time (the message's Date header, in
-UTC; TE sends the alert as the value is published), with float columns
-``actual``, ``consensus``, ``forecast`` (TE's own forecast), ``previous`` and
-``revised`` (NaN where the alert doesn't give one) and the string ``unit``
-(``"%"`` or ``""``). Magnitude suffixes are applied (``254K`` -> ``254000.0``),
-so values with different suffixes compare. The publisher updates the row's
-timestamp with upsert, so a message processed twice writes the same row.
+A TE alert (from alerts@tradingeconomics.com) looks like::
 
-The name comes from the subject (``name_pattern``'s ``name`` group if given,
-else the whole subject without ``Re:``/``Fwd:``-style prefixes), slugged to
-``[a-z0-9_]``: ``"United States Non Farm Payrolls"`` ->
-``united_states_non_farm_payrolls``. Values are found in the body by label
-(``labels``: column -> regex): the first number after the label, separated by
-whitespace (newlines too: HTML table cells become lines once tags are stripped)
-and an optional ``:``/``=``, e.g. ``Actual: 254K``, ``Actual 254K Consensus
-140K``. Both are parameters so the rule
-in tradingo-plat ``config/tradingo/mail.yaml`` can follow a change in TE's
-format without a release.
+    Subject: Euro Area Inflation Rate YoY Flash decreased to 3.7%
+
+    Euro Area Inflation Rate YoY Flash was reported at 3.7% in Nov from 4.0% in
+    the previous period. It was expected at 3.9%.
+
+The name is the subject up to its movement verb ("decreased to", "rose to",
+"remained unchanged at", ...), slugged to ``[a-z0-9_]``:
+``euro_area_inflation_rate_yoy_flash``. One row per alert, indexed by the
+message's Date (UTC; TE sends it as the value is published), with float columns
+``actual``, ``consensus`` and ``previous`` (NaN when the alert doesn't give one,
+e.g. no "It was expected at") and strings ``unit`` (``"%"`` or ``""``) and
+``period`` (the reference period, ``"Nov"``). Magnitude suffixes are applied
+(``254K`` -> ``254000.0``). The publisher updates the row's timestamp with
+upsert, so a message processed twice writes the same row.
+
+``patterns`` (column -> regex with a ``value`` group), ``period_pattern`` (a
+``period`` group) and ``name_pattern`` (a ``name`` group, searched in the
+subject) are parameters, so the rule in tradingo-plat
+``config/tradingo/mail.yaml`` can follow a change in TE's wording without a
+release. Keep the columns fixed: the symbols have a static schema.
 """
 
 from __future__ import annotations
@@ -45,23 +49,32 @@ import pandas as pd
 
 logger = logging.getLogger(__name__)
 
-COLUMNS = ("actual", "consensus", "forecast", "previous", "revised")
+COLUMNS = ("actual", "consensus", "previous")
 
-# Column -> label regex, matched case-insensitively against the start of a line.
-DEFAULT_LABELS: dict[str, str] = {
-    "actual": r"actual",
-    "consensus": r"consensus|expected|expectation",
-    "forecast": r"te\s*forecast|forecast",
-    "previous": r"previous|prior",
-    "revised": r"revised(?:\s+from)?",
+_VALUE = r"(?P<value>[-+−]?[$€£¥]?\d[\d,]*(?:\.\d+)?\s*(?:%|[KMBT]\b)?)"
+
+# Column -> regex whose `value` group is the number (case-insensitive).
+DEFAULT_PATTERNS: dict[str, str] = {
+    "actual": rf"\bwas reported at\s+{_VALUE}",
+    "consensus": rf"\bwas expected at\s+{_VALUE}",
+    "previous": rf"\bfrom\s+{_VALUE}\s+in the previous period",
 }
+DEFAULT_PERIOD_PATTERN = (
+    r"\bwas reported at\s+\S+\s+in\s+(?P<period>.+?)(?:\s+from\b|\.(?:\s|$))"
+)
+# Greedy name, then the last movement verb followed by to/at and a number.
+DEFAULT_NAME_PATTERN = (
+    r"^(?:(?:re|fwd?)\s*:\s*)*(?P<name>.+)\s+"
+    r"(?:increased|decreased|rose|fell|remained(?:\s+unchanged)?|was|stood|eased"
+    r"|edged\s+(?:up|down)|jumped|dropped|declined|grew|contracted|expanded"
+    r"|surged|slowed|accelerated|came\s+in|unexpectedly\s+\w+)"
+    r"\s+(?:to|at)\s+[-+−]?[$€£¥]?\d"
+)
 
-_PREFIX = re.compile(r"^\s*(?:(?:re|fw|fwd|alert)\s*:\s*|\[[^\]]*\]\s*)+", re.I)
 _NUMBER = re.compile(
-    r"""(?P<sign>[-+−])?\s*[$€£¥]?\s*
-        (?P<num>\d[\d,]*(?:\.\d+)?|\.\d+)
-        \s*(?P<suffix>%|[kmbt](?![a-z]))?""",
-    re.I | re.X,
+    r"(?P<sign>[-+−])?\s*[$€£¥]?\s*(?P<num>\d[\d,]*(?:\.\d+)?|\.\d+)"
+    r"\s*(?P<suffix>%|[kmbt](?![a-z]))?",
+    re.I,
 )
 _MULTIPLIER = {"k": 1e3, "m": 1e6, "b": 1e9, "t": 1e12}
 
@@ -93,41 +106,46 @@ def parse_value(text: str) -> tuple[float, str] | None:
 
 
 def release_name(subject: str, name_pattern: str | None = None) -> str:
-    if name_pattern:
-        match = re.search(name_pattern, subject)
-        if match is None or not match.groupdict().get("name"):
-            raise ReleaseParseError(
-                f"subject {subject!r} does not match name_pattern {name_pattern!r}"
-            )
-        return slug(match["name"])
-    return slug(_PREFIX.sub("", subject))
+    pattern = name_pattern or DEFAULT_NAME_PATTERN
+    match = re.search(pattern, subject.strip(), re.I)
+    if match is None or not match.groupdict().get("name"):
+        raise ReleaseParseError(
+            f"subject {subject!r} does not match name_pattern {pattern!r}"
+        )
+    return slug(match["name"])
 
 
 def parse_values(
-    text: str, labels: Mapping[str, str] | None = None
+    text: str, patterns: Mapping[str, str] | None = None
 ) -> dict[str, tuple[float, str]]:
-    """Column -> (value, unit) for each label followed by a number (first wins)."""
+    """Column -> (value, unit) for each pattern that matches ``text``."""
+    text = " ".join(text.split())  # sentences may be wrapped across lines
     found: dict[str, tuple[float, str]] = {}
-    for column, regex in (labels or DEFAULT_LABELS).items():
-        pattern = re.compile(
-            rf"(?<![a-z])(?:{regex})(?![a-z])\s*[:=]?\s*(?={_NUMBER.pattern})",
-            re.I | re.X,
-        )
-        if (match := pattern.search(text)) is None:
+    for column, regex in (patterns or DEFAULT_PATTERNS).items():
+        match = re.search(regex, text, re.I)
+        if match is None:
             continue
-        if (value := parse_value(text[match.end() :])) is not None:
+        if (value := parse_value(match["value"])) is not None:
             found[column] = value
     return found
 
 
+def parse_period(text: str, period_pattern: str | None = None) -> str:
+    text = " ".join(text.split())
+    match = re.search(period_pattern or DEFAULT_PERIOD_PATTERN, text, re.I)
+    return match["period"].strip() if match else ""
+
+
 def parse_release(
     mail: Mapping[str, Any],
-    labels: Mapping[str, str] | None = None,
+    patterns: Mapping[str, str] | None = None,
     name_pattern: str | None = None,
+    period_pattern: str | None = None,
 ) -> tuple[str, pd.DataFrame]:
     """(name, one-row frame) for the release in a tradingo-mail message dict."""
     name = release_name(str(mail.get("subject") or ""), name_pattern)
-    values = parse_values(str(mail.get("text") or ""), labels)
+    text = str(mail.get("text") or "")
+    values = parse_values(text, patterns)
     if "actual" not in values:
         raise ReleaseParseError(
             f"no actual value in message {mail.get('message_id')!r}"
@@ -140,12 +158,12 @@ def parse_release(
         stamp.tz_localize("UTC") if stamp.tzinfo is None else stamp.tz_convert("UTC")
     )
 
-    units = {unit for _, unit in values.values()}
     row: dict[str, Any] = {
         column: values[column][0] if column in values else math.nan
         for column in COLUMNS
     }
-    row["unit"] = "%" if "%" in units else ""
+    row["unit"] = values["actual"][1]
+    row["period"] = parse_period(text, period_pattern)
     frame = pd.DataFrame([row], index=pd.DatetimeIndex([stamp], name="timestamp"))
     frame[list(COLUMNS)] = frame[list(COLUMNS)].astype("float64")
     return name, frame
@@ -153,14 +171,15 @@ def parse_release(
 
 def releases_from_mail(
     mail: Mapping[str, Any],
-    labels: Mapping[str, str] | None = None,
+    patterns: Mapping[str, str] | None = None,
     name_pattern: str | None = None,
+    period_pattern: str | None = None,
 ) -> list[tuple[pd.DataFrame, tuple[str]]]:
     """tradingo-mail ``celery_task`` entry point; see the module docstring.
 
     Raises :class:`ReleaseParseError` (the worker task fails and logs it) for a
     message with no recognisable release, rather than writing nothing silently.
     """
-    name, frame = parse_release(mail, labels, name_pattern)
+    name, frame = parse_release(mail, patterns, name_pattern, period_pattern)
     logger.info("tradingeconomics release %s: %s", name, frame.iloc[0].to_dict())
     return [(frame, (name,))]

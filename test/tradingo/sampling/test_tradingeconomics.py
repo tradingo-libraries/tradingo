@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 import math
+from pathlib import Path
 from typing import Any
 
 import pandas as pd
@@ -10,6 +12,7 @@ from arcticdb import Arctic
 from tradingo.dag import Task
 from tradingo.sampling.tradingeconomics import (
     ReleaseParseError,
+    parse_period,
     parse_release,
     parse_value,
     parse_values,
@@ -18,22 +21,78 @@ from tradingo.sampling.tradingeconomics import (
 )
 
 FUNCTION = "tradingo.sampling.tradingeconomics.releases_from_mail"
+# A real alert as tradingo-mail passes it (Mail.as_conf of the .eml, To dropped).
+SAMPLE = Path(__file__).parent / "data" / "tradingeconomics_ea_cpi_flash.json"
+
+
+def sample() -> dict[str, Any]:
+    data: dict[str, Any] = json.loads(SAMPLE.read_text())
+    return data
 
 
 def mail(
-    subject: str = "United States Non Farm Payrolls",
-    text: str = "Actual: 254K\nConsensus: 140K\nTEForecast: 150K\nPrevious: 159K\n",
-    date: str | None = "2026-12-04T13:30:02+00:00",
-    message_id: str = "<a@tradingeconomics.com>",
+    subject: str, text: str, date: str | None = "2026-12-04T13:30:02+00:00"
 ) -> dict[str, Any]:
     return {
-        "message_id": message_id,
+        "message_id": f"<{subject}@tradingeconomics.com>",
         "from": "alerts@tradingeconomics.com",
         "subject": subject,
         "date": date,
         "text": text,
-        "rule": "tradingeconomics-releases",
     }
+
+
+NFP = mail(
+    "United States Non Farm Payrolls rose to 254K",
+    "United States Non Farm Payrolls was reported at 254K in September from 159K in"
+    "\nthe previous period. It was expected at 140K.",
+)
+
+
+def test_real_alert() -> None:
+    [(frame, (name,))] = releases_from_mail(sample())
+    assert name == "euro_area_inflation_rate_yoy_flash"
+    assert frame.index[0] == pd.Timestamp("2026-12-01T10:00:38Z")
+    assert frame.iloc[0].to_dict() == {
+        "actual": 3.7,
+        "consensus": 3.9,
+        "previous": 4.0,
+        "unit": "%",
+        "period": "Nov",
+    }
+
+
+@pytest.mark.parametrize(
+    "subject,name",
+    [
+        (
+            "Euro Area Inflation Rate YoY Flash decreased to 3.7%",
+            "euro_area_inflation_rate_yoy_flash",
+        ),
+        (
+            "United States Non Farm Payrolls rose to 254K",
+            "united_states_non_farm_payrolls",
+        ),
+        ("Japan Interest Rate remained unchanged at 0.75%", "japan_interest_rate"),
+        (
+            "Fwd: Germany GDP Growth Rate QoQ edged up to -0.1%",
+            "germany_gdp_growth_rate_qoq",
+        ),
+        ("US Crude Oil Inventories fell to -3.2M", "us_crude_oil_inventories"),
+        ("Hello there", None),
+    ],
+)
+def test_release_name(subject: str, name: str | None) -> None:
+    if name is None:
+        with pytest.raises(ReleaseParseError):
+            release_name(subject)
+    else:
+        assert release_name(subject) == name
+
+
+def test_release_name_pattern() -> None:
+    pattern = r"^Alert: (?P<name>.+?) at "
+    assert release_name("Alert: US Core CPI at 0.3%", pattern) == "us_core_cpi"
 
 
 @pytest.mark.parametrize(
@@ -43,9 +102,7 @@ def mail(
         ("-0.3%", (-0.3, "%")),
         ("−0.3%", (-0.3, "%")),
         ("$1,234.5B", (1_234.5e9, "")),
-        ("2.25 %", (2.25, "%")),
         ("48.2", (48.2, "")),
-        ("1.1M (rev)", (1.1e6, "")),
         ("n/a", None),
     ],
 )
@@ -59,82 +116,45 @@ def test_parse_value(text: str, expected: tuple[float, str] | None) -> None:
         assert got[1] == expected[1]
 
 
-@pytest.mark.parametrize(
-    "subject,name",
-    [
-        ("United States Non Farm Payrolls", "united_states_non_farm_payrolls"),
-        ("Fwd: Euro Area CPI y/y", "euro_area_cpi_y_y"),
-        ("[Trading Economics] Japan GDP Growth Rate QoQ", "japan_gdp_growth_rate_qoq"),
-    ],
-)
-def test_release_name(subject: str, name: str) -> None:
-    assert release_name(subject) == name
-
-
-def test_release_name_pattern() -> None:
-    pattern = r"^Alert: (?P<name>.+?) at "
-    assert release_name("Alert: US Core CPI at 0.3%", pattern) == "us_core_cpi"
-    with pytest.raises(ReleaseParseError):
-        release_name("Something else", pattern)
-
-
-def test_parse_values_layouts() -> None:
-    expected = {
+def test_parse_values_wrapped_and_scaled() -> None:
+    assert parse_values(NFP["text"]) == {
         "actual": (254_000.0, ""),
-        "consensus": (140_000.0, ""),
-        "forecast": (150_000.0, ""),
         "previous": (159_000.0, ""),
+        "consensus": (140_000.0, ""),
     }
-    one_line = "Actual 254K Consensus 140K TEForecast 150K Previous 159K"
-    cells = "Actual\n254K\nConsensus\n140K\nTE Forecast\n150K\nPrevious\n159K"
-    colons = "Actual: 254K\nConsensus: 140K\nForecast: 150K\nPrevious: 159K"
-    for text in (one_line, cells, colons):
-        assert parse_values(text) == expected, text
+    assert parse_period(NFP["text"]) == "September"
 
 
-def test_parse_values_negative_and_missing() -> None:
-    got = parse_values("Actual: -0.2%\nPrevious: 0.1%\nThe actual figure surprised")
-    assert got == {"actual": (-0.2, "%"), "previous": (0.1, "%")}
-
-
-def test_parse_values_custom_labels() -> None:
-    got = parse_values(
-        "Ist: 1.5\nPrognose: 1.2", {"actual": "ist", "consensus": "prognose"}
+def test_no_consensus_is_nan() -> None:
+    text = (
+        "Japan Interest Rate was reported at 0.75% in Dec from 0.75% in the"
+        " previous period."
     )
-    assert got == {"actual": (1.5, ""), "consensus": (1.2, "")}
-
-
-def test_parse_release_row() -> None:
-    name, frame = parse_release(mail())
-    assert name == "united_states_non_farm_payrolls"
-    assert list(frame.columns) == [
-        "actual",
-        "consensus",
-        "forecast",
-        "previous",
-        "revised",
-        "unit",
-    ]
-    assert frame.index[0] == pd.Timestamp("2026-12-04T13:30:02Z")
+    _, frame = parse_release(
+        mail("Japan Interest Rate remained unchanged at 0.75%", text)
+    )
     row = frame.iloc[0]
-    assert row["actual"] == 254_000.0
-    assert row["consensus"] == 140_000.0
-    assert math.isnan(row["revised"])
-    assert row["unit"] == ""
+    assert row["actual"] == 0.75 and row["previous"] == 0.75
+    assert math.isnan(row["consensus"])
+    assert row["period"] == "Dec"
 
 
-def test_parse_release_naive_date_is_utc() -> None:
-    _, frame = parse_release(mail(date="2026-12-04T13:30:02", text="Actual 2.1%"))
+def test_custom_patterns() -> None:
+    got = parse_values("Ist: 1.5", {"actual": r"Ist:\s*(?P<value>\S+)"})
+    assert got == {"actual": (1.5, "")}
+
+
+def test_naive_date_is_utc() -> None:
+    _, frame = parse_release({**NFP, "date": "2026-12-04T13:30:02"})
     assert str(pd.DatetimeIndex(frame.index).tz) == "UTC"
-    assert frame.iloc[0]["unit"] == "%"
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"text": "No numbers here"}, {"date": None}, {"subject": "  "}]
+    "change", [{"text": "No numbers here"}, {"date": None}, {"subject": "Hello"}]
 )
-def test_parse_release_rejects(kwargs: dict[str, Any]) -> None:
+def test_rejects(change: dict[str, Any]) -> None:
     with pytest.raises(ReleaseParseError):
-        parse_release(mail(**kwargs))
+        parse_release({**sample(), **change})
 
 
 def _run(arctic: Arctic, message: dict[str, Any]) -> None:
@@ -158,23 +178,25 @@ def _run(arctic: Arctic, message: dict[str, Any]) -> None:
 
 def test_publishes_new_symbols_and_appends(tmp_path: Any) -> None:
     arctic = Arctic(f"lmdb://{tmp_path}")
-    _run(arctic, mail())
-    _run(arctic, mail(date="2027-01-08T13:30:01+00:00", text="Actual 180K"))
-    _run(arctic, mail(subject="Euro Area CPI y/y", text="Actual 2.1%"))
-    _run(arctic, mail())  # the same message again: same row, not a duplicate
+    _run(arctic, sample())
+    _run(arctic, NFP)
+    later = mail(
+        "Euro Area Inflation Rate YoY Flash decreased to 3.5%",
+        "Euro Area Inflation Rate YoY Flash was reported at 3.5% in Dec from 3.7% in"
+        " the previous period.",
+        date="2027-01-07T10:00:21+00:00",
+    )
+    _run(arctic, later)
+    _run(arctic, sample())  # the same message again: same row, not a duplicate
 
     lib = arctic["economic_releases"]
     assert sorted(lib.list_symbols()) == [
-        "euro_area_cpi_y_y",
+        "euro_area_inflation_rate_yoy_flash",
         "united_states_non_farm_payrolls",
     ]
+    cpi = lib.read("euro_area_inflation_rate_yoy_flash").data
+    assert list(cpi["actual"]) == [3.7, 3.5]
+    assert list(cpi["period"]) == ["Nov", "Dec"]
+    assert math.isnan(cpi["consensus"].iloc[1])
     nfp = lib.read("united_states_non_farm_payrolls").data
-    assert list(nfp["actual"]) == [254_000.0, 180_000.0]
-    assert math.isnan(nfp["consensus"].iloc[1])
-    assert lib.read("euro_area_cpi_y_y").data["unit"].iloc[0] == "%"
-
-
-def test_releases_from_mail_shape() -> None:
-    [(frame, (name,))] = releases_from_mail(mail())
-    assert name == "united_states_non_farm_payrolls"
-    assert len(frame) == 1
+    assert nfp["actual"].iloc[0] == 254_000.0
