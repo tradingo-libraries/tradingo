@@ -641,15 +641,15 @@ class TestIGProfiles:
             ig_profile_prefix(profile)
 
 
-class TestIGAccountSwitch:
+class TestIGAccountLogin:
     """get_ig_service against a real IGService with IG's HTTP API faked."""
 
     @staticmethod
     def _login(
         monkeypatch: pytest.MonkeyPatch,
         profile: str,
-        switch: tuple[int, dict[str, Any]] = (200, {"dealingEnabled": True}),
-    ) -> tuple[Any, list[tuple[str, Any]]]:
+        status: int = 200,
+    ) -> tuple[Any, list[dict[str, Any]]]:
         """Log in as ``profile``; the login's default account is ``DEFAULT``."""
         import json
 
@@ -663,52 +663,85 @@ class TestIGAccountSwitch:
             monkeypatch.delenv(k, raising=False)
         monkeypatch.setenv("IG_CFD_DEMO_ACC_NUMBER", "CFD1")
         monkeypatch.setenv("IG_SPREADBET_DEMO_ACC_NUMBER", "DEFAULT")
-        requests_made: list[tuple[str, Any]] = []
+        made: list[dict[str, Any]] = []
 
         def request(
             self: Any, method: str, url: str, **kwargs: Any
         ) -> requests.Response:
-            requests_made.append((method, json.loads(kwargs["data"])))
+            headers = {**self.headers, **(kwargs.get("headers") or {})}
+            made.append(
+                {
+                    "method": method,
+                    "path": url.partition("/gateway/deal")[2],
+                    "version": headers.get("VERSION"),
+                    "account": headers.get("IG-ACCOUNT-ID"),
+                    "auth": headers.get("Authorization"),
+                    "body": json.loads(kwargs["data"]) if kwargs.get("data") else None,
+                }
+            )
             response = requests.Response()
-            if method == "POST":
-                response.status_code, body = 200, {"currentAccountId": "DEFAULT"}
+            response.status_code = status if method == "POST" else 200
+            if response.status_code != 200:
+                body: dict[str, Any] = {"errorCode": "error.security.invalid-details"}
+            elif method == "POST" and headers.get("VERSION") == "3":
+                # v3 answers with the login's default account, whatever was asked
+                body = {
+                    "accountId": "DEFAULT",
+                    "oauthToken": {
+                        "access_token": "oauth-1",
+                        "refresh_token": "refresh-1",
+                        "token_type": "Bearer",
+                        "expires_in": "60",
+                    },
+                }
+            elif method == "POST":
+                body = {"currentAccountId": "DEFAULT"}
+                response.headers["CST"] = "cst"
                 response.headers["X-SECURITY-TOKEN"] = "token-DEFAULT"
             else:
-                response.status_code, body = switch
-                if response.status_code == 200:
-                    response.headers["X-SECURITY-TOKEN"] = "token-CFD1"
+                body = {"marketDetails": []}
             response._content = json.dumps(body).encode()
             return response
 
         monkeypatch.setattr(requests.Session, "request", request)
-        return get_ig_service(profile=profile), requests_made
+        return get_ig_service(profile=profile), made
 
-    def test_switches_to_the_profiles_account(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        service, made = self._login(monkeypatch, "CFD_DEMO")
-        assert [method for method, _ in made] == ["POST", "PUT"]
-        assert made[0][1]["identifier"] == "demo-user"
-        assert made[1][1] == {"accountId": "CFD1", "defaultAccount": False}
-        # The token later requests (orders included) are sent with.
-        assert service.session.headers["X-SECURITY-TOKEN"] == "token-CFD1"
-        assert service.ACC_NUMBER == "CFD1"
-
-    @pytest.mark.parametrize("profile", ["demo", "spreadbet_demo"])
-    def test_no_switch_without_account_or_when_already_on_it(
+    @pytest.mark.parametrize("profile", ["cfd_demo", "CFD_DEMO", "spreadbet_demo"])
+    def test_account_profile_is_a_v3_login_on_its_account(
         self, monkeypatch: pytest.MonkeyPatch, profile: str
     ) -> None:
+        account = "DEFAULT" if profile.startswith("spreadbet") else "CFD1"
         service, made = self._login(monkeypatch, profile)
-        assert [method for method, _ in made] == ["POST"]
-        assert service.session.headers["X-SECURITY-TOKEN"] == "token-DEFAULT"
+        # One login and no PUT /session: a v2 account switch moves the whole
+        # login and invalidates its other sessions' account tokens.
+        (login,) = made
+        assert (login["method"], login["path"], login["version"]) == (
+            "POST",
+            "/session",
+            "3",
+        )
+        assert login["body"]["identifier"] == "demo-user"
+        assert service.ACC_NUMBER == account
 
-    def test_failed_switch_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        with pytest.raises(Exception, match="error.switch.invalid-account"):
-            self._login(
-                monkeypatch,
-                "cfd_demo",
-                switch=(400, {"errorCode": "error.switch.invalid-account"}),
-            )
+        # Later requests (orders included) name the account themselves.
+        service.fetch_markets_by_epics("A,B", detailed=False)
+        assert made[-1]["account"] == account
+        assert made[-1]["auth"] == "Bearer oauth-1"
+
+    def test_login_profile_is_a_v2_login_on_the_default_account(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        service, made = self._login(monkeypatch, "demo")
+        assert [(m["method"], m["version"]) for m in made] == [("POST", "2")]
+        assert service.session.headers["X-SECURITY-TOKEN"] == "token-DEFAULT"
+        assert service.ACC_NUMBER is None
+
+    @pytest.mark.parametrize("profile", ["demo", "cfd_demo"])
+    def test_failed_login_raises(
+        self, monkeypatch: pytest.MonkeyPatch, profile: str
+    ) -> None:
+        with pytest.raises(Exception, match="invalid-details"):
+            self._login(monkeypatch, profile, status=401)
 
 
 class TestSampleInstrument:
