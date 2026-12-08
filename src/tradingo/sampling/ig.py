@@ -57,9 +57,17 @@ def get_ig_service(
         either login, e.g. ``cfd_prod``. Explicit ``username`` etc. override the
         profile's values.
     :param acc_number: account to use, overriding the profile's. The session is
-        switched to it, for this session only (the login's default account is left
-        alone), and a failed switch raises. With neither set, the session stays on
-        the login's default account.
+        then a v3 (OAuth) login, which sends the account with every request
+        (``IG-ACCOUNT-ID``), and a login IG refuses raises. With neither set, it is
+        a v2 login on the login's default account.
+
+    Why not a v2 login and ``PUT /session``: IG keeps one active account per
+    *login* for v2 sessions. Switching one session's account invalidates the
+    account token of every other v2 session of the login on another account, so
+    they fail with ``error.security.account-token-invalid`` (seen when the
+    sampler ran cfd_prod and spreadbet_prod sessions side by side). v3 sessions
+    each act on their own account and leave the login's account alone. trading_ig
+    refreshes a v3 token before a request once it has expired.
     :param use_rate_limiter: trading_ig's in-process token bucket. Its setup sleeps
         60/allowance (~2.1s) on login, then a further ~2.1s before every request after
         the first. It is per process, so it never throttled parallel DAG tasks against
@@ -112,15 +120,11 @@ def get_ig_service(
         retryer=retryer,
     )
 
-    session = service.create_session()
-    # v2 logins ignore acc_number and open on the login's default account. IG
-    # rejects a switch to the account the session is already on.
-    if acc_number and session["currentAccountId"] != acc_number:
-        try:
-            service.switch_account(acc_number, False)
-        except Exception:
-            service.session.close()
-            raise
+    try:
+        service.create_session(version="3" if acc_number else "2")
+    except Exception:
+        service.session.close()
+        raise
     return service
 
 
