@@ -99,7 +99,7 @@ src/tradingo/
 │   ├── dukascopy.py    # Dukascopy tick data sampling
 │   ├── ib.py           # Interactive Brokers sampling
 │   ├── instruments.py  # Instrument metadata
-│   ├── tradingeconomics.py  # TE alert emails (via tradingo-mail) -> economic_releases/<name>
+│   ├── tradingeconomics.py  # TE alert emails (via tradingo-mail) -> economic_releases/<name>; calendar digests -> economic_calendar/<country_event>
 │   └── quality.py      # Data quality checks
 ├── backfill/           # Historical data loaders
 │   ├── dukascopy.py    # Dukascopy bulk backfill
