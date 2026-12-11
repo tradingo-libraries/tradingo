@@ -103,6 +103,7 @@ src/tradingo/
 │   └── quality.py      # Data quality checks
 ├── backfill/           # Historical data loaders
 │   ├── dukascopy.py    # Dukascopy bulk backfill
+│   ├── forexfactory.py # ForexFactory economic calendar 2007+ -> economic_calendar_ff/<ccy>_<event> (+ catalog)
 │   └── forexsb.py      # ForexSB CSV backfill
 ├── engine/             # Live trading execution
 │   ├── ig.py           # IG Markets order execution
