@@ -32,7 +32,8 @@ list is then a string of names separated by spaces, and a blank cell the default
 * ``forexfactory``: ForexFactory symbols, oldest first, chained when ForexFactory
   renamed the event (CHF ``libor_rate`` to 2019, then ``snb_policy_rate``). A
   link's first row with no previous takes the last actual of the link before.
-* ``tradingeconomics``: ``<library>/<symbol>`` paths, in priority order.
+* ``tradingeconomics``: ``<library>/<symbol>`` paths, in priority order. One that
+  doesn't exist yet (TE hasn't sent that release) is skipped.
 * ``scale`` (default 1): multiplies ForexFactory's values into tradingeconomics'
   units, with ``unit`` replacing ForexFactory's (natural gas storage:
   ForexFactory's ``-23B`` is -2.3e10, TE's ``-23Bcf`` is -23, so ``scale: 1.0e-9``,
@@ -318,12 +319,14 @@ def _names(value: str | Iterable[str] | None) -> list[str]:
     return value.split() if isinstance(value, str) else list(value)
 
 
-def _read(arctic: Arctic, path: str, default_library: str) -> pd.DataFrame | None:
+def _read(
+    arctic: Arctic, path: str, default_library: str, level: int = logging.WARNING
+) -> pd.DataFrame | None:
     library, _, symbol = path.rpartition("/")
     library = library or default_library
     lib = arctic.get_library(library)
     if not lib.has_symbol(symbol):
-        logger.warning("economic series: %s/%s does not exist", library, symbol)
+        logger.log(level, "economic series: %s/%s does not exist", library, symbol)
         return None
     data: pd.DataFrame = lib.read(symbol).data
     return data
@@ -368,7 +371,8 @@ def merge_economic_series(
         )
         te = []
         for path in _names(options.get("tradingeconomics")):
-            frame = _read(arctic, path, "")
+            # TE creates a symbol at its first alert / digest: not there yet is normal.
+            frame = _read(arctic, path, "", level=logging.DEBUG)
             if frame is not None and not frame.empty:
                 te.append(
                     tradingeconomics_rows(
