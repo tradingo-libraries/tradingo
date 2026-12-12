@@ -93,6 +93,7 @@ src/tradingo/
 ├── portfolio.py        # Portfolio construction helpers
 ├── plotting.py         # Visualisation utilities
 ├── utils.py            # Shared utilities
+├── economic_series.py  # One series per release: ForexFactory history + tradingeconomics -> economic_series/<name>, jump report -> economic_series/jumps
 ├── sampling/           # Data providers
 │   ├── ig.py           # IG Markets OHLCV sampling + deal/position sampling
 │   ├── yf.py           # Yahoo Finance sampling
