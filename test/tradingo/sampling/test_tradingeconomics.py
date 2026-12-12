@@ -274,6 +274,24 @@ def test_calendar_digest() -> None:
     assert "united_states_jobless_claims_4_week_average" in rows
 
 
+def test_calendar_currency_sign_spaced_from_number() -> None:
+    # As in the 2026-12-11 US digest: "$ 2.911T" merged two rows into one.
+    text = (
+        "United States Economic Calendar Event Actual Previous Reserve Balances with"
+        " Fed Banks $3.043T $ 2.911T Fed Balance Sheet $6.743T $6.738T Monthly Budget"
+        " Statement $-183B $-404B More Download the Trading Economics app"
+    )
+    rows = {
+        name: (actual[0], previous[0])
+        for name, actual, previous in parse_calendar_rows(text)
+    }
+    assert rows == {
+        "Reserve Balances with Fed Banks": (3.043e12, 2.911e12),
+        "Fed Balance Sheet": (6.743e12, 6.738e12),
+        "Monthly Budget Statement": (-183e9, -404e9),
+    }
+
+
 def test_calendar_sign_after_currency() -> None:
     rows = dict(parse_calendar(load("tradingeconomics_jp_calendar.json")))
     flows = rows["japan_stock_investment_by_foreigners"].iloc[0]

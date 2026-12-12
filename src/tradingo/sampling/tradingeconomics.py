@@ -269,6 +269,9 @@ def parse_calendar_rows(
     if footer is not None:
         body = body[: footer.start()]
     body = re.sub(r"\s+More\s*$", "", body)
+    # TE sometimes spaces a currency sign from its number ("$ 2.911T"); a lone "$"
+    # would end the run of values and merge the row into the next one.
+    body = re.sub(r"([$€£¥])\s+(?=[-+−]?\d)", r"\1", body)
 
     tokens = body.split()
     rows: list[tuple[str, tuple[float, str], tuple[float, str]]] = []
