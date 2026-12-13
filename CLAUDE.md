@@ -96,7 +96,7 @@ src/tradingo/
 ├── economic_series.py  # One series per release: ForexFactory history + tradingeconomics -> economic_series/<name>, jump report -> economic_series/jumps
 ├── sampling/           # Data providers
 │   ├── ig.py           # IG Markets OHLCV sampling + deal/position sampling
-│   ├── yf.py           # Yahoo Finance sampling
+│   ├── yf.py           # Yahoo Finance sampling; earnings events: sample_earnings_dates (raw, per ticker) -> create_earnings_universe (long table)
 │   ├── dukascopy.py    # Dukascopy tick data sampling
 │   ├── ib.py           # Interactive Brokers sampling
 │   ├── instruments.py  # Instrument metadata
