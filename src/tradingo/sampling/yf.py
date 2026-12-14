@@ -1,7 +1,7 @@
 """Yahoo Finance data provider."""
 
 import logging
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import pandas as pd
@@ -166,6 +166,148 @@ def create_universe(
         keys=present_symbols,
     ).reorder_levels([1, 0], axis=1)
     return tuple(cast(pd.DataFrame, result[field]) for field in fields)
+
+
+# Earnings events, one row per event. Raw symbols (one per ticker) and the
+# universe table share these columns; the universe adds ``ticker`` first. A
+# fixed long schema means adding or removing tickers never changes a stored
+# schema (static-schema libraries can't take new columns).
+EARNINGS_INDEX = "earnings_date"
+EARNINGS_COLUMNS = (
+    "event_type",
+    "eps_estimate",
+    "reported_eps",
+    "surprise_pct",
+    "sampled_at",
+)
+_EARNINGS_RENAME = {
+    "EPS Estimate": "eps_estimate",
+    "Reported EPS": "reported_eps",
+    "Surprise(%)": "surprise_pct",
+    "Surprise (%)": "surprise_pct",
+    "Event Type": "event_type",
+}
+# yfinance maps Yahoo's eventtype codes to names with a string regex, so codes
+# that arrive as ints come through unmapped.
+_EARNINGS_EVENT_TYPES = {
+    "1": "call",
+    "2": "earnings",
+    "11": "meeting",
+    "call": "call",
+    "earnings": "earnings",
+    "meeting": "meeting",
+}
+
+
+def _event_type(value: Any) -> str:
+    if value is None or (isinstance(value, float) and np.isnan(value)):
+        return "unknown"
+    text = str(value).strip()
+    return _EARNINGS_EVENT_TYPES.get(text.lower(), text.lower() or "unknown")
+
+
+def _sort_earnings(df: pd.DataFrame, by: list[str]) -> pd.DataFrame:
+    """Sort by the index, then ``by``: rows of one timestamp in a stable order."""
+    return (
+        df.reset_index()
+        .sort_values([EARNINGS_INDEX, *by], kind="stable")
+        .set_index(EARNINGS_INDEX)
+    )
+
+
+def normalise_earnings_dates(
+    raw: pd.DataFrame,
+    sampled_at: pd.Timestamp,
+) -> pd.DataFrame:
+    """``Ticker.get_earnings_dates`` output to the stored earnings schema.
+
+    Index ``earnings_date`` (UTC, the event's start time as Yahoo has it, so
+    before / after the open can be told in exchange time). ``surprise_pct`` is
+    in percent. yfinance turns a reported or estimated 0.0 into NaN.
+    """
+    df = raw.rename(columns=_EARNINGS_RENAME)
+    for column in EARNINGS_COLUMNS:
+        if column not in df.columns:
+            df[column] = np.nan
+    index = pd.DatetimeIndex(df.index)
+    index = index.tz_localize("UTC") if index.tz is None else index.tz_convert("UTC")
+    df.index = index.as_unit("ns").rename(EARNINGS_INDEX)
+    df["event_type"] = df["event_type"].map(_event_type).astype(object)
+    for column in ("eps_estimate", "reported_eps", "surprise_pct"):
+        df[column] = pd.to_numeric(df[column], errors="coerce").astype("float64")
+    df["sampled_at"] = pd.Timestamp(sampled_at).tz_convert("UTC").as_unit("ns")
+    df = df.loc[:, list(EARNINGS_COLUMNS)]
+    df = df[pd.notna(df.index)]
+    df = df.reset_index().drop_duplicates().set_index(EARNINGS_INDEX)
+    return _sort_earnings(df, ["event_type"])
+
+
+def sample_earnings_dates(
+    ticker: str,
+    limit: int = 100,
+    allow_empty: bool = False,
+) -> pd.DataFrame:
+    """Past and upcoming earnings events of one ticker from Yahoo Finance.
+
+    ``limit`` is the number of events (Yahoo caps it at 100, about 25 years of
+    quarters including the next ~4 scheduled ones). The publisher updates the
+    stored symbol over the returned range, so upcoming dates Yahoo has since
+    moved are replaced rather than left behind, and history older than the
+    response is kept.
+
+    Yahoo has no earnings for ETFs and indices: those return an empty frame
+    (nothing is written) with ``allow_empty``, and raise otherwise, so a
+    vendor failure on a stock fails the task.
+    """
+    sampled_at = pd.Timestamp.now(tz="UTC")
+    logger.info("querying yfinance earnings dates ticker=%s limit=%s", ticker, limit)
+    raw = yf.Ticker(ticker).get_earnings_dates(limit=limit)
+    if raw is None or raw.empty:
+        if allow_empty:
+            logger.warning("Yahoo Finance returned no earnings for %s", ticker)
+            return pd.DataFrame(
+                columns=list(EARNINGS_COLUMNS),
+                index=pd.DatetimeIndex([], tz="UTC", name=EARNINGS_INDEX),
+            )
+        raise ProviderDataError(f"Yahoo Finance returned no earnings for {ticker=}")
+    return normalise_earnings_dates(raw, sampled_at)
+
+
+@symbols.lib_provider(earnings_lib="{earnings_lib}")  # pyright: ignore
+def create_earnings_universe(
+    earnings_lib: Library,
+    tickers: list[str],
+) -> pd.DataFrame:
+    """Long table of every ticker's earnings events, from the raw symbols.
+
+    One row per (``earnings_date``, ``ticker``, ``event_type``), sorted in that
+    order; columns ``ticker`` then :data:`EARNINGS_COLUMNS`. Rebuilt in full
+    on every run (a universe's history is a few thousand rows), so the update
+    over its whole range drops tickers that left the universe and dates that
+    moved. Tickers with no raw symbol yet are logged and left out.
+    """
+    available = set(earnings_lib.list_symbols())
+    present = [t for t in tickers if t in available]
+    if missing := sorted(set(tickers).difference(present)):
+        logger.warning("no earnings sampled yet for: %s", missing)
+    if not present:
+        return pd.DataFrame()
+
+    frames = []
+    for ticker in present:
+        df = pd.DataFrame(cast(VersionedItem, earnings_lib.read(ticker)).data)
+        if df.empty:
+            continue
+        df.insert(0, "ticker", ticker)
+        frames.append(df)
+    if not frames:
+        return pd.DataFrame()
+    result = pd.concat(frames)
+    result.index = (
+        pd.DatetimeIndex(result.index).tz_convert("UTC").rename(EARNINGS_INDEX)
+    )
+    result["ticker"] = result["ticker"].astype(object)
+    return _sort_earnings(result, ["ticker", "event_type"])
 
 
 def adjust_fx_series(
