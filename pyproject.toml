@@ -98,7 +98,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 "tradingo.templates" = ["*.yaml"]
-"tradingo.research_loop" = ["templates/*.md", "templates/*.py"]
 
 [build-system]
 requires = [
@@ -121,7 +120,6 @@ tradingo_task = "tradingo.sampler:task_root_sampler"
 [project.scripts]
 tradingo-cli = "tradingo.cli:main"
 tradingo-engine-ib = "tradingo.engine.ib:main"
-tradingo-research-loop = "tradingo.research_loop.cli:main"
 
 [tool.setuptools_scm]
 

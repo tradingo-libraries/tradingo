@@ -94,8 +94,6 @@ src/tradingo/
 ├── plotting.py         # Visualisation utilities
 ├── utils.py            # Shared utilities
 ├── economic_series.py  # One series per release: ForexFactory history + tradingeconomics -> economic_series/<name>, jump report -> economic_series/jumps
-├── research_loop/      # Agent research loop: IS-only FX evaluator (costs, carry, look-ahead check,
-│                       #   deflated Sharpe over a trial ledger), sealed one-shot hold-out; tradingo-research-loop CLI
 ├── sampling/           # Data providers
 │   ├── ig.py           # IG Markets OHLCV sampling + deal/position sampling
 │   ├── yf.py           # Yahoo Finance sampling
