@@ -1,0 +1,9 @@
+{
+  "message_id": "<010001a2610dc5d8-cbda6678-72de-49c9-97c9-b31cdf61a399-000000@email.amazonses.com>",
+  "from": "alerts@tradingeconomics.com",
+  "from_name": "TRADING ECONOMICS",
+  "subject": "United States Economic Calendar",
+  "date": "2026-12-10T17:43:42+00:00",
+  "text": "United States Economic Calendar Event Actual Previous 30-Year Mortgage Rate 7.23% 7.21% 15-Year Mortgage Rate 6.51% 6.50% 8-Week Bill Auction 4.200% 4.160% 4-Week Bill Auction 4.105% 4.100% Cleveland CPI MoM 0.3% 0.3% EIA Natural Gas Stocks Change -23Bcf -24Bcf Real Earnings MoM 0.3% 0% Jobless Claims 4-week Average 191.75K 194K Initial Jobless Claims 193K 181K Inflation Rate MoM -0.1% 0.4% More Download the Trading Economics app TRADING ECONOMICS New York | Lisbon To unsubscribe or manage your alert, click here .",
+  "rule": "tradingeconomics-calendar"
+}

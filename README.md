@@ -214,6 +214,34 @@ Set the following env vars:
   5. `IG_SERVICE_USERNAME`
   6. `IG_SERVICE_PASSWORD`
 
+These are the `demo` IG credential profile, which IG tasks use by default. Further
+profiles use their own prefix, `IG_<PROFILE>_*` (e.g. `IG_PROD_USERNAME`,
+`IG_PROD_PASSWORD`, `IG_PROD_API_KEY`, `IG_PROD_ACC_TYPE`, optional
+`IG_PROD_ACC_NUMBER`).
+
+A profile named `<account>_demo` or `<account>_prod` is one account of that login. It
+reuses the login's credentials and needs only its own account number:
+
+| Profile | Login | Account number |
+|---------|-------|----------------|
+| `shares_prod` | `IG_PROD_*` | `IG_SHARES_PROD_ACC_NUMBER` |
+| `cfd_prod` | `IG_PROD_*` | `IG_CFD_PROD_ACC_NUMBER` |
+| `spreadbet_prod` | `IG_PROD_*` | `IG_SPREADBET_PROD_ACC_NUMBER` |
+| `spreadbet_demo` | `IG_SERVICE_*` | `IG_SPREADBET_DEMO_ACC_NUMBER` |
+| `cfd_demo` | `IG_SERVICE_*` | `IG_CFD_DEMO_ACC_NUMBER` |
+
+After login the session is switched to that account (the login's default account doesn't
+change). A missing account number or a failed switch is an error, so a task never falls
+back to another account. Profile names are case-insensitive. A task selects one with
+`ig_profile`:
+
+```yaml
+sample.ig.prices:
+  function: tradingo.sampling.ig.sample_instrument
+  params:
+    ig_profile: cfd_prod
+```
+
 And run
 
 ```bash

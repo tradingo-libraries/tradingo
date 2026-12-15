@@ -20,6 +20,8 @@ from arcticdb import Arctic
 from tradingo.portfolio import (
     aggregate_portfolio,
     apply_dealing_rules,
+    map_positions,
+    point_in_time,
     portfolio_construction,
     volatility_target,
 )
@@ -38,7 +40,7 @@ def arctic() -> Arctic:
 @pytest.fixture
 def date_range() -> pd.DatetimeIndex:
     """Standard date range for tests."""
-    return pd.bdate_range(start="2024-01-01", periods=20, tz="UTC")
+    return pd.bdate_range(start="2024-01-01", periods=20, tz="UTC").as_unit("ns")
 
 
 @pytest.fixture
@@ -1038,7 +1040,9 @@ class TestApplyDealingRules:
     ) -> None:
         """Test dealing rules on a single instrument."""
 
-        dates = pd.date_range("2024-01-01", periods=len(theoretical_position))
+        dates = pd.date_range(
+            "2024-01-01", periods=len(theoretical_position), unit="ns"
+        )
         positions = pd.DataFrame({"SYM": theoretical_position}, index=dates)
         instruments = pd.DataFrame(
             {
@@ -1056,7 +1060,7 @@ class TestApplyDealingRules:
     def test_apply_dealing_rules_multiple_instruments(self) -> None:
         """Test dealing rules applied independently per instrument."""
 
-        dates = pd.date_range("2024-01-01", periods=4)
+        dates = pd.date_range("2024-01-01", periods=4, unit="ns")
         positions = pd.DataFrame(
             {
                 "A": [0.0, 2.5, 4.5, 6.5],  # lot_size=2, min_deal=0
@@ -1083,10 +1087,48 @@ class TestApplyDealingRules:
         )
         pd.testing.assert_frame_equal(result, expected)
 
+    def test_apply_dealing_rules_strips_float_noise(self) -> None:
+        """Lot multiples are exact to the lot size's decimal places."""
+
+        dates = pd.date_range("2024-01-01", periods=2, unit="ns")
+        positions = pd.DataFrame({"SOXX": [0.0, 14.1234]}, index=dates)
+        instruments = pd.DataFrame(
+            {
+                "instrument.lotSize": [0.01],
+                "dealingRules.minDealSize.value": [0.01],
+            },
+            index=pd.Index(["SOXX"], name="Symbol"),
+        )
+
+        result = apply_dealing_rules(positions, instruments)
+
+        # 1412 * 0.01 == 14.120000000000001 without rounding
+        assert repr(float(result["SOXX"].iloc[-1])) == "14.12"
+
+    def test_apply_dealing_rules_shares_are_whole_units(self) -> None:
+        """SHARES round to whole units despite a 0.01 lot; other types don't."""
+
+        dates = pd.date_range("2024-01-01", periods=4)
+        path = [0.4, 1.35, 2.6, 0.2]
+        positions = pd.DataFrame({"ETF": path, "FX": path}, index=dates)
+        instruments = pd.DataFrame(
+            {
+                "instrument.type": ["SHARES", "CURRENCIES"],
+                "instrument.lotSize": [0.01, 0.01],
+                "dealingRules.minDealSize.value": [1.0, 0.01],
+            },
+            index=pd.Index(["ETF", "FX"], name="Symbol"),
+        )
+
+        result = apply_dealing_rules(positions, instruments)
+
+        assert result["ETF"].to_list() == [0.0, 1.0, 3.0, 0.0]
+        assert result["FX"].to_list() == path
+
     def test_apply_dealing_rules_missing_instruments(self) -> None:
         """Missing instruments default to lot_size=1, min_deal=0."""
 
-        dates = pd.date_range("2024-01-01", periods=3)
+        dates = pd.date_range("2024-01-01", periods=3, unit="ns")
         positions = pd.DataFrame({"MISSING": [0.0, 1.5, 2.5]}, index=dates)
         instruments = pd.DataFrame(
             {
@@ -1444,7 +1486,7 @@ class TestVolatilityTarget:
     @pytest.fixture
     def vol_dates(self) -> pd.DatetimeIndex:
         """Date index with enough periods for rolling volatility calculation."""
-        return pd.bdate_range(start="2024-01-01", periods=50, tz="UTC")
+        return pd.bdate_range(start="2024-01-01", periods=50, tz="UTC").as_unit("ns")
 
     @pytest.fixture
     def stable_prices(self, vol_dates: pd.DatetimeIndex) -> pd.DataFrame:
@@ -1826,5 +1868,173 @@ class TestVolatilityTarget:
         assert (result["A"] == 0).all()
 
 
+class TestMapPositions:
+    """Map source-keyed positions to IG epics with price/currency scaling."""
+
+    @pytest.fixture
+    def index(self) -> pd.DatetimeIndex:
+        return pd.date_range("2026-11-02", periods=3, freq="D", tz="UTC", unit="ns")
+
+    @pytest.fixture
+    def mapping(self) -> dict[str, dict[str, object]]:
+        return {
+            "USD/JPY": {
+                "epic": "CS.D.USDJPY.TODAY.IP",
+                "price_scale": 100,
+                "quote_ccy": "JPY",
+            },
+            "USD/CAD": {
+                "epic": "CS.D.USDCAD.TODAY.IP",
+                "price_scale": 10000,
+                "quote_ccy": "CAD",
+            },
+            "IVV": {"epic": "KA.D.CSPXLN.CASH.IP", "price_scale": 100},
+        }
+
+    def test_scales_down_by_price_factor(
+        self, index: pd.DatetimeIndex, mapping: dict[str, dict[str, object]]
+    ) -> None:
+        positions = pd.DataFrame(
+            {"USD/JPY": [1000.0] * 3, "USD/CAD": [5000.0] * 3, "IVV": [50.0] * 3},
+            index=index,
+        )
+        result = map_positions(positions, mapping)
+
+        assert list(result.columns) == [
+            "CS.D.USDJPY.TODAY.IP",
+            "CS.D.USDCAD.TODAY.IP",
+            "KA.D.CSPXLN.CASH.IP",
+        ]
+        assert result["CS.D.USDJPY.TODAY.IP"].iloc[0] == pytest.approx(10.0)
+        assert result["CS.D.USDCAD.TODAY.IP"].iloc[0] == pytest.approx(0.5)
+        assert result["KA.D.CSPXLN.CASH.IP"].iloc[0] == pytest.approx(0.5)
+
+    @pytest.mark.parametrize(
+        "source,src_px,ig_px",
+        [("USD/JPY", 158.438, 15843.8), ("USD/CAD", 1.39709, 13970.9)],
+    )
+    def test_exposure_is_preserved(
+        self,
+        index: pd.DatetimeIndex,
+        mapping: dict[str, dict[str, object]],
+        source: str,
+        src_px: float,
+        ig_px: float,
+    ) -> None:
+        """size * ig_price == units * source_price."""
+        units = 1000.0
+        positions = pd.DataFrame({source: [units] * 3}, index=index)
+        size = map_positions(positions, mapping).to_numpy()[0, 0]
+        assert size * ig_px == pytest.approx(units * src_px)
+
+    def test_converts_quote_ccy_to_account_ccy(
+        self, index: pd.DatetimeIndex, mapping: dict[str, dict[str, object]]
+    ) -> None:
+        positions = pd.DataFrame(
+            {"USD/JPY": [1000.0] * 3, "USD/CAD": [1000.0] * 3}, index=index
+        )
+        fx = pd.DataFrame(
+            {
+                "GBP/USD": [1.25, 1.25, 1.30],
+                "USD/JPY": [150.0, 150.0, 160.0],
+                "USD/CAD": [1.40, 1.40, 1.40],
+            },
+            index=index,
+        )
+        result = map_positions(positions, mapping, fx_rates=fx)
+
+        # 1 JPY in GBP = 1 / (USDJPY * GBPUSD)
+        assert result["CS.D.USDJPY.TODAY.IP"].iloc[0] == pytest.approx(
+            10 / (150.0 * 1.25)
+        )
+        assert result["CS.D.USDJPY.TODAY.IP"].iloc[2] == pytest.approx(
+            10 / (160.0 * 1.30)
+        )
+        assert result["CS.D.USDCAD.TODAY.IP"].iloc[0] == pytest.approx(
+            0.1 / (1.40 * 1.25)
+        )
+
+    def test_fx_rates_forward_filled_onto_positions(
+        self, index: pd.DatetimeIndex, mapping: dict[str, dict[str, object]]
+    ) -> None:
+        positions = pd.DataFrame({"USD/JPY": [1000.0] * 3}, index=index)
+        fx = pd.DataFrame(
+            {"GBP/USD": [1.25], "USD/JPY": [150.0]},
+            index=index[:1] - pd.Timedelta(hours=1),
+        )
+        result = map_positions(positions, mapping, fx_rates=fx)
+        assert result.notna().all().all()
+
+    def test_missing_fx_rate_gives_nan(
+        self, index: pd.DatetimeIndex, mapping: dict[str, dict[str, object]]
+    ) -> None:
+        positions = pd.DataFrame({"USD/JPY": [1000.0] * 3}, index=index)
+        fx = pd.DataFrame(
+            {"GBP/USD": [1.25] * 3, "USD/JPY": [np.nan, 150.0, 150.0]}, index=index
+        )
+        result = map_positions(positions, mapping, fx_rates=fx)
+        assert np.isnan(result.to_numpy()[0, 0])
+        assert result.iloc[1, 0] == pytest.approx(10 / (150.0 * 1.25))
+
+    def test_sub_unit_quote_ccy(self, index: pd.DatetimeIndex) -> None:
+        mapping = {
+            "COFFEE.CMD/USX": {
+                "epic": "CC.D.KC.USS.IP",
+                "price_scale": 100,
+                "quote_ccy": "USX",
+            }
+        }
+        positions = pd.DataFrame({"COFFEE.CMD/USX": [100.0] * 3}, index=index)
+        fx = pd.DataFrame({"GBP/USD": [1.25] * 3}, index=index)
+        result = map_positions(positions, mapping, fx_rates=fx)
+        assert result.iloc[0, 0] == pytest.approx(1.0 * 0.01 / 1.25)
+
+    def test_unknown_currency_raises(self, index: pd.DatetimeIndex) -> None:
+        mapping = {"X": {"epic": "E", "price_scale": 1, "quote_ccy": "XXX"}}
+        positions = pd.DataFrame({"X": [1.0] * 3}, index=index)
+        fx = pd.DataFrame({"GBP/USD": [1.25] * 3}, index=index)
+        with pytest.raises(KeyError, match="XXX"):
+            map_positions(positions, mapping, fx_rates=fx)
+
+    def test_unmapped_dropped_and_shared_epics_summed(
+        self, index: pd.DatetimeIndex
+    ) -> None:
+        mapping = {
+            "RUSSELL.IDX/USD": {"epic": "IX.D.RUSSELL.DAILY.IP", "price_scale": 1},
+            "USSC2000.IDX/USD": {"epic": "IX.D.RUSSELL.DAILY.IP", "price_scale": 1},
+        }
+        positions = pd.DataFrame(
+            {
+                "RUSSELL.IDX/USD": [1.0, 2.0, np.nan],
+                "USSC2000.IDX/USD": [3.0, np.nan, np.nan],
+                "BUND.TR/EUR": [9.0, 9.0, 9.0],
+            },
+            index=index,
+        )
+        result = map_positions(positions, mapping)
+        assert list(result.columns) == ["IX.D.RUSSELL.DAILY.IP"]
+        assert result.iloc[:2, 0].tolist() == [4.0, 2.0]
+        assert np.isnan(result.to_numpy()[2, 0])
+        assert result.index.equals(index)
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_point_in_time_is_the_latest_row() -> None:
+    index = pd.DatetimeIndex(["2026-01-01", "2026-01-02"], tz="UTC", name="DateTime")
+    daily = pd.DataFrame({"gearing": [0.1, 0.2]}, index=index)
+    bars = pd.DataFrame(
+        {"A": [1.0, 2.0]},
+        index=pd.DatetimeIndex(
+            ["2026-01-02 14:45", "2026-01-02 15:00"], tz="UTC", name="Other"
+        ),
+    )
+
+    pd.testing.assert_frame_equal(point_in_time(daily), daily.iloc[-1:])
+
+    at_run = point_in_time(daily, at=bars)
+    assert at_run.index.equals(bars.index[-1:])
+    assert at_run.index.name == "DateTime"
+    assert at_run["gearing"].tolist() == [0.2]

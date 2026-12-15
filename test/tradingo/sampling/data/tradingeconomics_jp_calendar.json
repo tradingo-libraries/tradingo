@@ -1,0 +1,9 @@
+{
+  "message_id": "<010001a2610bc4a8-e60517ce-35ec-4eca-a760-13897fa9c57d-000000@email.amazonses.com>",
+  "from": "alerts@tradingeconomics.com",
+  "from_name": "TRADING ECONOMICS",
+  "subject": "Japan Economic Calendar",
+  "date": "2026-12-10T17:41:30+00:00",
+  "text": "Japan Economic Calendar Event Actual Previous 5-Year JGB Auction 2.067% 2.186% PPI YoY 7.7% 7.4% PPI MoM 0.6% 1.0% Stock Investment by Foreigners ¥-260.8B ¥-467B Foreign Bond Investment ¥-789.6B ¥-36.8B BSI Large Manufacturing QoQ 7.5% 7.6% More Download the Trading Economics app TRADING ECONOMICS New York | Lisbon To unsubscribe or manage your alert, click here .",
+  "rule": "tradingeconomics-calendar"
+}
