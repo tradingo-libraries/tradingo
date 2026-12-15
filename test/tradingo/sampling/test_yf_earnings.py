@@ -84,6 +84,33 @@ def test_sample_earnings_dates_calls_yahoo(ticker: MagicMock) -> None:
     assert len(df) == 4
 
 
+def _page(start: str, rows: int) -> pd.DataFrame:
+    """``rows`` quarterly events, newest first, ending at ``start``."""
+    dates = pd.date_range(end=start, periods=rows, freq="91D")[::-1]
+    return _yf_frame(
+        [(f"{d:%Y-%m-%d} 16:00", 1.0, 1.0, 0.0, "Earnings") for d in dates]
+    )
+
+
+@pytest.mark.parametrize("last", [_page("1952-01-01", 13), None])
+@patch("tradingo.sampling.yf.yf.Ticker")
+def test_sample_earnings_dates_pages_past_the_cap(
+    ticker: MagicMock, last: pd.DataFrame | None
+) -> None:
+    get = ticker.return_value.get_earnings_dates
+    get.side_effect = [_page("2027-01-28", 100), _page("2002-01-01", 100), last]
+
+    df = sample_earnings_dates("AAPL")
+
+    assert [c.kwargs for c in get.call_args_list] == [
+        {"limit": 100},
+        {"limit": 100, "offset": 100},
+        {"limit": 100, "offset": 200},
+    ]
+    assert len(df) == 200 + (0 if last is None else len(last))
+    assert df.index.is_monotonic_increasing
+
+
 @pytest.mark.parametrize("response", [None, pd.DataFrame()])
 @patch("tradingo.sampling.yf.yf.Ticker")
 def test_sample_earnings_dates_empty(ticker: MagicMock, response: Any) -> None:

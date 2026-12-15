@@ -242,6 +242,29 @@ def normalise_earnings_dates(
     return _sort_earnings(df, ["event_type"])
 
 
+# Yahoo's largest earnings page, and a ceiling on pages in case it ever ignores
+# ``offset`` and keeps serving full ones.
+_EARNINGS_PAGE = 100
+_EARNINGS_MAX_PAGES = 10
+
+
+def _fetch_earnings_dates(ticker: str, limit: int) -> pd.DataFrame | None:
+    """The newest ``limit`` events; at Yahoo's page cap, all older pages too."""
+    tk = yf.Ticker(ticker)
+    page = tk.get_earnings_dates(limit=limit)
+    if limit < _EARNINGS_PAGE or page is None or len(page) < _EARNINGS_PAGE:
+        return cast("pd.DataFrame | None", page)
+    pages = [page]
+    for number in range(1, _EARNINGS_MAX_PAGES):
+        page = tk.get_earnings_dates(limit=limit, offset=number * _EARNINGS_PAGE)
+        if page is None or page.empty:
+            break
+        pages.append(page)
+        if len(page) < _EARNINGS_PAGE:
+            break
+    return cast(pd.DataFrame, pd.concat(pages))
+
+
 def sample_earnings_dates(
     ticker: str,
     limit: int = 100,
@@ -249,9 +272,10 @@ def sample_earnings_dates(
 ) -> pd.DataFrame:
     """Past and upcoming earnings events of one ticker from Yahoo Finance.
 
-    ``limit`` is the number of events (Yahoo caps it at 100, about 25 years of
-    quarters including the next ~4 scheduled ones). The publisher updates the
-    stored symbol over the returned range, so upcoming dates Yahoo has since
+    ``limit`` is the number of events. Yahoo caps a page at 100 (about 25 years
+    of quarters including the next ~4 scheduled ones); at that cap the older
+    pages are fetched as well, so the whole history comes back. The publisher
+    updates the stored symbol over the returned range, so upcoming dates Yahoo has since
     moved are replaced rather than left behind, and history older than the
     response is kept.
 
@@ -261,7 +285,7 @@ def sample_earnings_dates(
     """
     sampled_at = pd.Timestamp.now(tz="UTC")
     logger.info("querying yfinance earnings dates ticker=%s limit=%s", ticker, limit)
-    raw = yf.Ticker(ticker).get_earnings_dates(limit=limit)
+    raw = _fetch_earnings_dates(ticker, limit)
     if raw is None or raw.empty:
         if allow_empty:
             logger.warning("Yahoo Finance returned no earnings for %s", ticker)
