@@ -23,7 +23,7 @@ dependencies = [
   "PyYAML",
   "jinja2",
   "matplotlib",
-  "yfinance",
+  "yfinance>=1.8.0",
   "lxml>=6.0.3",
   "pandas_market_calendars",
   "trading_ig>=0.0.24",
